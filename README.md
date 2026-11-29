@@ -14,12 +14,11 @@ cargo install --path .
 
 ## Usage
 
-First time: just run `vastx`.
-1. Logs you in to vast.ai
-2. Prompts you to select a model (as of now, just qwen2.5-1.5b, qwen3-8b, mistral-7b or deepseek-r1-7b`)
-3. Pick a GPU from a couple rightsized options.
-4. Wait 3-4 minutes for the instance to start, download the model, install llama.cpp, start serving...
-5. You are now live. Prompt your chatbot through cURL! (at this point an example command will be printed)
+Run `vastx`. First run prompts you to log in to vast.ai.
+
+Then just pick a model, pick a GPU, wait a bit, and you're live. Chat with your newly spawned bot in the shell that appears.
+
+Available models: qwen2.5-1.5b, qwen3-8b, mistral-7b, deepseek-r1-7b. There's no reason it can't be any arbitrary model, I just haven't added that capability yet.
 
 Some other commands:
 ```
