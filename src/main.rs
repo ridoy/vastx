@@ -872,9 +872,9 @@ fn setup_script(m: &Model, context: u64) -> String {
     format!(
         r#"set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-if ! command -v curl >/dev/null || ! dpkg -s libgomp1 >/dev/null 2>&1; then
+if ! command -v curl >/dev/null || ! command -v aria2c >/dev/null || ! dpkg -s libgomp1 >/dev/null 2>&1; then
   echo "Installing system packages"
-  apt-get update -qq && apt-get install -y -qq curl ca-certificates libgomp1 >/dev/null
+  apt-get update -qq && apt-get install -y -qq curl ca-certificates aria2 libgomp1 >/dev/null
 fi
 if [ ! -x /opt/llama/llama-server ]; then
   echo "Installing llama.cpp {LLAMA_RELEASE}"
@@ -885,7 +885,10 @@ fi
 if [ ! -f {gguf} ]; then
   echo "Downloading {file} from Hugging Face"
   mkdir -p /workspace/models
-  curl -fL --retry 3 -C - -# -o {gguf}.part {url}
+  # One connection to Hugging Face's CDN is slow; aria2c splits the file into parallel range
+  # requests and resumes where an interrupted download stopped.
+  aria2c -x 16 -s 16 -k 32M -c --file-allocation=none --summary-interval=0 \
+    --console-log-level=warn -d /workspace/models -o {file}.part {url}
   mv {gguf}.part {gguf}
 fi
 if ! curl -sf http://127.0.0.1:{port}/health >/dev/null; then
@@ -1169,6 +1172,7 @@ mod tests {
             m.gguf_revision
         )));
         assert!(s.contains("--alias qwen3-8b"));
+        assert!(s.contains("aria2c -x 16 -s 16"));
         assert!(s.contains("-c 8192 --host 127.0.0.1 --port 8080"));
         for guard in [
             "if [ ! -x /opt/llama/llama-server ]",
