@@ -933,7 +933,8 @@ fn setup(m: &Model, key: &std::path::Path, host: &str, port: u16) -> Result<()> 
     Ok(())
 }
 
-/// Forwards llama-server to a free local port and keeps the tunnel open until Ctrl-C.
+/// Forwards llama-server to a free local port and opens a chat on it. The tunnel closes
+/// when the chat ends; the instance keeps running.
 fn tunnel(m: &Model, id: u64, key: &std::path::Path, host: &str, port: u16) -> Result<()> {
     let local = free_port(REMOTE_PORT)?;
     let mut child = Command::new("ssh")
@@ -946,26 +947,72 @@ fn tunnel(m: &Model, id: u64, key: &std::path::Path, host: &str, port: u16) -> R
             "ServerAliveInterval=30",
         ])
         .args(["-L", &format!("{local}:127.0.0.1:{REMOTE_PORT}")])
+        // The chat reads the keyboard, so ssh mustn't.
+        .stdin(std::process::Stdio::null())
         .spawn()
         .context("running ssh")?;
+    let url = format!("http://localhost:{local}/v1");
+    let result = chat(m, &url);
+    let _ = child.kill();
+    let _ = child.wait();
+    eprintln!("Tunnel closed. `vastx connect {id}` reopens it; `vastx down {id}` stops billing.");
+    result
+}
+
+fn chat(m: &Model, url: &str) -> Result<()> {
+    use std::io::{BufRead, Write};
+    // ssh takes a moment to open the forward.
+    for _ in 0..40 {
+        if ureq::get(&format!("{url}/models")).call().is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     eprintln!(
-        "\nServing {name} at http://localhost:{local}/v1 (OpenAI-compatible). Try:\n",
-        name = m.name
-    );
-    println!(
-        "curl -s http://localhost:{local}/v1/chat/completions -H 'Content-Type: application/json' \
-         -d '{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'",
+        "\n{} is ready (OpenAI-compatible API at {url}). Ctrl-D quits.\n",
         m.name
     );
-    eprintln!(
-        "\nCtrl-C closes the tunnel. The GPU keeps billing until `vastx down {id}`; \
-         `vastx connect {id}` reopens the tunnel."
-    );
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("the tunnel closed ({status})");
+    let mut messages: Vec<Value> = vec![];
+    let mut line = String::new();
+    loop {
+        eprint!("> ");
+        line.clear();
+        if std::io::stdin().lock().read_line(&mut line)? == 0 {
+            eprintln!();
+            return Ok(());
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        messages.push(json!({"role": "user", "content": line.trim()}));
+        let body = json!({"model": m.name, "messages": messages, "stream": true});
+        let mut res = match ureq::post(&format!("{url}/chat/completions")).send_json(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: {e}");
+                messages.pop();
+                continue;
+            }
+        };
+        let mut reply = String::new();
+        let mut out = std::io::stdout().lock();
+        for l in std::io::BufReader::new(res.body_mut().as_reader()).lines() {
+            if let Some(text) = sse_content(&l?) {
+                write!(out, "{text}")?;
+                out.flush()?;
+                reply.push_str(&text);
+            }
+        }
+        writeln!(out, "\n")?;
+        messages.push(json!({"role": "assistant", "content": reply}));
     }
-    Ok(())
+}
+
+/// The answer text in one line of an OpenAI-style event stream, if it carries any.
+/// Reasoning ("thinking") deltas are skipped.
+fn sse_content(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line.strip_prefix("data: ")?).ok()?;
+    Some(v["choices"][0]["delta"]["content"].as_str()?.to_string())
 }
 
 /// `preferred` if nothing is listening there, otherwise the next free port above it.
@@ -1137,6 +1184,22 @@ mod tests {
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let p = busy.local_addr().unwrap().port();
         assert_ne!(free_port(p).unwrap(), p);
+    }
+
+    #[test]
+    fn parses_stream_lines() {
+        assert_eq!(
+            sse_content(r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#).as_deref(),
+            Some("Hi")
+        );
+        for skip in [
+            r#"data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#,
+            "data: [DONE]",
+            "",
+            ": keepalive",
+        ] {
+            assert_eq!(sse_content(skip), None, "{skip}");
+        }
     }
 
     #[test]
