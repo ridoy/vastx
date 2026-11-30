@@ -10,7 +10,8 @@ const GIB: f64 = (1u64 << 30) as f64;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Run open-weight models on rented GPUs. Run with no command to get started."
+    about = "Run open-weight models on rented GPUs. With no command, vastx runs `up`.",
+    after_help = "Typical session:\n  vastx                 log in on first run, pick a model and GPU, then chat\n  vastx ps              list running instances\n  vastx connect <ID>    chat with a running instance again\n  vastx down <ID>       destroy it so it stops billing"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -23,19 +24,19 @@ enum Cmd {
     Login,
     /// List the available models with their size and the GPU memory they need
     Models,
-    /// Find GPU offers that fit a model and pick one
+    /// Show the cheapest GPU offers that fit a model, without renting one
     Gpus {
         /// One of the names from `vastx models`; prompts if left out
         model: Option<String>,
     },
-    /// Rent a GPU, start a model on it and open a tunnel to it
+    /// Rent a GPU, start a model on it and chat with it (the API stays open while you chat)
     Up {
         /// One of the names from `vastx models`; prompts if left out
         model: Option<String>,
     },
     /// List the GPU instances vastx is running for you
     Ps,
-    /// Reopen the tunnel to a running instance, restarting the model server if needed
+    /// Chat with a running instance again, restarting its model server if needed
     Connect {
         /// Instance id from `vastx ps`
         id: u64,
