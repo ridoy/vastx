@@ -459,10 +459,14 @@ mod vast {
             self.http.put(&format!("{API}{path}"), body)
         }
 
-        /// Rents `offer` and returns the new instance's id.
-        pub fn rent(&self, offer: &Offer, model: &str, disk_gb: u64) -> Result<u64> {
+        /// Rents `offer`, running `onstart` when its container boots, and returns the new
+        /// instance's id.
+        pub fn rent(&self, offer: &Offer, model: &str, disk_gb: u64, onstart: &str) -> Result<u64> {
             let res = self
-                .put(&format!("/asks/{}/", offer.id), &rent_body(model, disk_gb))
+                .put(
+                    &format!("/asks/{}/", offer.id),
+                    &rent_body(model, disk_gb, onstart),
+                )
                 .map_err(|e| {
                     if e.to_string().contains("insufficient_credit") {
                         anyhow::anyhow!(
@@ -543,7 +547,7 @@ mod vast {
         })
     }
 
-    pub(super) fn rent_body(model: &str, disk_gb: u64) -> Value {
+    pub(super) fn rent_body(model: &str, disk_gb: u64, onstart: &str) -> Value {
         json!({
             "client_id": "me",
             "image": IMAGE,
@@ -553,6 +557,7 @@ mod vast {
             "runtype": "ssh_direc ssh_proxy",
             // Fail right away if someone else rented the offer first, instead of queueing.
             "cancel_unavail": true,
+            "onstart": onstart,
         })
     }
 
@@ -566,7 +571,9 @@ mod vast {
         pub status: String,
         /// vast's latest progress note, like "Pulling image".
         pub status_msg: String,
-        pub ssh: Option<(String, u16)>,
+        /// Where SSH may answer, best first: the host's own port, then vast's proxy. Some
+        /// hosts firewall the direct port, so both are tried.
+        pub ssh: Vec<(String, u16)>,
     }
 
     impl Instance {
@@ -588,7 +595,11 @@ mod vast {
                 dph: v["dph_total"].as_f64().unwrap_or(0.0),
                 status: v["actual_status"].as_str().unwrap_or("starting").into(),
                 status_msg: v["status_msg"].as_str().unwrap_or("").trim().into(),
-                ssh: direct.or(proxy).map(|(port, host)| (host, port)),
+                ssh: [direct, proxy]
+                    .into_iter()
+                    .flatten()
+                    .map(|(port, host)| (host, port))
+                    .collect(),
             })
         }
     }
@@ -669,7 +680,7 @@ fn disk_gb(info: &ModelInfo) -> u64 {
     info.weight_bytes.div_ceil(1_000_000_000) + 10
 }
 
-fn pick_offer(vast: &Vast, model: &Model) -> Result<(Offer, Need)> {
+fn pick_offer(vast: &Vast, model: &Model) -> Result<(Offer, Need, ModelInfo)> {
     let info = ModelInfo::fetch(&Http::new(env::var("HF_TOKEN").ok(), true), model)?;
     let need = Need {
         gpu_ram_mib: info.vram_bytes().div_ceil(1 << 20),
@@ -694,7 +705,7 @@ fn pick_offer(vast: &Vast, model: &Model) -> Result<(Offer, Need)> {
         .items(shown)
         .default(0)
         .interact()?;
-    Ok((shown[i].clone(), need))
+    Ok((shown[i].clone(), need, info))
 }
 
 fn require_login() -> Result<Config> {
@@ -707,7 +718,7 @@ fn require_login() -> Result<Config> {
 fn cmd_gpus(model: Option<&str>) -> Result<()> {
     let config = require_login()?;
     let model = pick_model(model)?;
-    let (offer, _) = pick_offer(&Vast::new(config.vast_api_key), model)?;
+    let (offer, _, _) = pick_offer(&Vast::new(config.vast_api_key), model)?;
     eprintln!(
         "Picked {} in {} at ${:.3}/hr (offer {}). Rent it with `vastx up {}`.",
         offer.gpu_name, offer.location, offer.dph, offer.id, model.name
@@ -721,9 +732,11 @@ fn cmd_up(model: Option<&str>) -> Result<()> {
     let config = require_login()?;
     let vast = Vast::new(config.vast_api_key.clone());
     let model = pick_model(model)?;
-    let (offer, need) = pick_offer(&vast, model)?;
+    let (offer, need, info) = pick_offer(&vast, model)?;
     let key = ensure_ssh_key(&vast)?;
-    let id = vast.rent(&offer, model.name, need.disk_gb)?;
+    // Setup starts when the container boots, so the downloads overlap the wait for SSH.
+    let onstart = setup_script(model, info.context());
+    let id = vast.rent(&offer, model.name, need.disk_gb, &onstart)?;
     eprintln!(
         "Rented instance {id}: {} in {} at ${:.3}/hr.",
         offer.gpu_name, offer.location, offer.dph
@@ -782,20 +795,12 @@ fn wait_for_ssh(vast: &Vast, id: u64, key: &std::path::Path) -> Result<(String, 
         if inst.status_msg.contains("Error response from daemon") {
             bail!("the host couldn't start the image: {}", inst.status_msg);
         }
-        if let (true, Some((host, port))) = (inst.status == "running", inst.ssh.clone()) {
+        if inst.status == "running" && !inst.ssh.is_empty() {
             let since = *running_since.get_or_insert_with(now);
-            let out = Command::new("ssh")
-                .args(ssh_command(key, &host, port).into_iter().skip(1))
-                .args(["-o", "ConnectTimeout=10", "true"])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .context("running ssh")?;
-            if out.status.success() {
-                return Ok((host, port));
-            }
-            // vast prints a welcome banner on stderr; the last line is ssh's actual error.
-            let err = String::from_utf8_lossy(&out.stderr);
-            let reason = err.lines().last().unwrap_or("no response");
+            let reason = match reachable(key, &inst.ssh)? {
+                Ok(addr) => return Ok(addr),
+                Err(reason) => reason,
+            };
             let note = format!("waiting for SSH: {reason}");
             if note != last_ssh {
                 eprintln!("  {note}");
@@ -813,6 +818,29 @@ fn wait_for_ssh(vast: &Vast, id: u64, key: &std::path::Path) -> Result<(String, 
         }
         std::thread::sleep(std::time::Duration::from_secs(10));
     }
+}
+
+/// The first address in `addrs` that accepts SSH, or the last error ssh gave.
+fn reachable(
+    key: &std::path::Path,
+    addrs: &[(String, u16)],
+) -> Result<std::result::Result<(String, u16), String>> {
+    let mut reason = String::from("no SSH address yet");
+    for (host, port) in addrs {
+        let out = Command::new("ssh")
+            .args(ssh_command(key, host, *port).into_iter().skip(1))
+            .args(["-o", "ConnectTimeout=10", "true"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .context("running ssh")?;
+        if out.status.success() {
+            return Ok(Ok((host.clone(), *port)));
+        }
+        // vast prints a welcome banner on stderr; the last line is ssh's actual error.
+        let err = String::from_utf8_lossy(&out.stderr);
+        reason = err.lines().last().unwrap_or("no response").to_string();
+    }
+    Ok(Err(reason))
 }
 
 /// One line of progress. Docker reports each image layer separately, so those collapse
@@ -863,14 +891,25 @@ const LLAMA_RELEASE: &str = "b12777";
 /// the SSH tunnel, so nothing is exposed to the internet.
 const REMOTE_PORT: u16 = 8080;
 
-/// Shell script that installs llama.cpp, downloads the model and starts llama-server. Every step
-/// is skipped when already done, so `vastx connect` can rerun it safely.
+/// Shell script that installs llama.cpp, downloads the model and starts llama-server. It runs
+/// twice: as the instance's onstart when the container boots, and over SSH once vastx connects.
+/// A lock makes the second run wait for the first, and every step is skipped when already done,
+/// so the SSH run either finds the work finished or completes what the boot run didn't.
 fn setup_script(m: &Model, context: u64) -> String {
     let rel = format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE}");
     let build = "bin-ubuntu-cuda-12.8-x64.tar.gz";
     let gguf = format!("/workspace/models/{}", m.gguf_file);
     format!(
         r#"set -euo pipefail
+exec 9>/tmp/vastx-setup.lock
+if ! flock -n 9; then
+  echo "Setup started when the instance booted; waiting for it to finish"
+  until flock -n 9; do
+    [ -f {gguf}.part ] && printf '\r  downloaded %s MB ' $(( $(stat -c %s {gguf}.part) / 1000000 ))
+    sleep 2
+  done
+  echo
+fi
 export DEBIAN_FRONTEND=noninteractive
 if ! command -v curl >/dev/null || ! dpkg -s libgomp1 >/dev/null 2>&1; then
   echo "Installing system packages"
@@ -893,7 +932,7 @@ if ! curl -sf http://127.0.0.1:{port}/health >/dev/null; then
   pkill -f /opt/llama/llama-server || true
   cd /opt/llama
   LD_LIBRARY_PATH=/opt/llama nohup ./llama-server -m {gguf} --alias {name} -ngl 999 \
-    -c {context} --host 127.0.0.1 --port {port} >/workspace/llama-server.log 2>&1 &
+    -c {context} --host 127.0.0.1 --port {port} >/workspace/llama-server.log 2>&1 9>&- &
   for _ in $(seq 1 600); do
     curl -sf http://127.0.0.1:{port}/health >/dev/null && exit 0
     kill -0 $! 2>/dev/null || break
@@ -1037,10 +1076,13 @@ fn cmd_connect(id: u64) -> Result<()> {
                 inst.model
             )
         })?;
-    let (host, port) = inst
-        .ssh
-        .with_context(|| format!("instance {id} isn't reachable yet ({})", inst.status))?;
     let key = ensure_ssh_key(&vast)?;
+    let (host, port) = reachable(&key, &inst.ssh)?.map_err(|reason| {
+        anyhow::anyhow!(
+            "instance {id} isn't reachable over SSH ({}: {reason})",
+            inst.status
+        )
+    })?;
     setup(model, &key, &host, port)?;
     tunnel(model, id, &key, &host, port)
 }
@@ -1063,7 +1105,7 @@ fn cmd_ps() -> Result<()> {
 }
 
 fn ps_row(i: &Instance) -> String {
-    let ssh = match &i.ssh {
+    let ssh = match i.ssh.first() {
         Some((host, port)) => format!("root@{host} -p {port}"),
         None => "-".into(),
     };
@@ -1169,6 +1211,9 @@ mod tests {
             m.gguf_revision
         )));
         assert!(s.contains("--alias qwen3-8b"));
+        assert!(s.contains("flock -n 9"));
+        // The server must not inherit the lock, or later runs wait on it forever.
+        assert!(s.contains("2>&1 9>&- &"));
         assert!(s.contains("-c 8192 --host 127.0.0.1 --port 8080"));
         for guard in [
             "if [ ! -x /opt/llama/llama-server ]",
@@ -1176,6 +1221,25 @@ mod tests {
             "if ! curl -sf",
         ] {
             assert!(s.contains(guard), "{guard}");
+        }
+    }
+
+    #[test]
+    fn setup_script_is_valid_bash() {
+        use std::io::Write;
+        for m in &MODELS {
+            let mut child = Command::new("bash")
+                .arg("-n")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(setup_script(m, 8192).as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success(), "{}", m.name);
         }
     }
 
@@ -1254,11 +1318,12 @@ mod tests {
 
     #[test]
     fn rent_body_labels_and_pins_image() {
-        let b = vast::rent_body("qwen3-8b-awq", 47);
+        let b = vast::rent_body("qwen3-8b-awq", 47, "echo hi");
         assert_eq!(b["label"], "vastx:qwen3-8b-awq");
         assert_eq!(b["image"], vast::IMAGE);
         assert_eq!(b["disk"], 47);
         assert_eq!(b["cancel_unavail"], true);
+        assert_eq!(b["onstart"], "echo hi");
     }
 
     #[test]
@@ -1270,7 +1335,10 @@ mod tests {
         let i = Instance::parse(&direct).unwrap();
         assert_eq!(i.model, "mistral-7b");
         assert_eq!(i.status_msg, "success, running");
-        assert_eq!(i.ssh, Some(("1.2.3.4".into(), 40022)));
+        assert_eq!(
+            i.ssh,
+            [("1.2.3.4".into(), 40022), ("ssh4.vast.ai".into(), 12345)]
+        );
         assert_eq!(
             ps_row(&i),
             "7          mistral-7b       RTX 3090         running       0.240  root@1.2.3.4 -p 40022"
@@ -1280,7 +1348,7 @@ mod tests {
             "ssh_host": "ssh4.vast.ai", "ssh_port": 12345});
         let i = Instance::parse(&loading).unwrap();
         assert_eq!(i.status, "starting");
-        assert_eq!(i.ssh, Some(("ssh4.vast.ai".into(), 12345)));
+        assert_eq!(i.ssh, [("ssh4.vast.ai".into(), 12345)]);
 
         for other in [
             json!({"id": 9, "label": "my training run"}),
