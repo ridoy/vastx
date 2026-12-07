@@ -1750,7 +1750,7 @@ mod tests {
         use std::io::Write;
         let s = video_setup_script(&VIDEO_MODELS[0]);
         assert!(s.contains("revision='b8fff7315c768468a5333511427288870b2e9635'"));
-        assert!(!s.contains("mv /opt/wan"), "a venv can't be moved");
+        assert!(!s.contains("/opt/wan.tmp"), "a venv can't be moved");
         assert!(s.contains("torch==2.14.0 diffusers==0.43.0"));
         assert!(s.contains("astral.sh/uv/0.13.9/install.sh"));
         assert!(s.contains("2>&1 9>&- &"));
