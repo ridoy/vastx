@@ -1343,15 +1343,18 @@ if ! command -v uv >/dev/null; then
   echo "Installing uv {UV_VERSION}"
   curl -LsSf https://astral.sh/uv/{UV_VERSION}/install.sh | sh >/dev/null
 fi
-if [ ! -x /opt/wan/bin/python ]; then
+# Installed in place and marked done afterwards: a venv can't be moved, because its scripts
+# keep the absolute path of its python.
+if [ ! -f /opt/wan/.complete ]; then
   echo "Installing PyTorch and Diffusers"
-  uv venv -q /opt/wan.tmp --python 3.12
-  uv pip install -q --python /opt/wan.tmp/bin/python {VIDEO_PACKAGES}
-  mv /opt/wan.tmp /opt/wan
+  uv venv -q --allow-existing /opt/wan --python 3.12
+  uv pip install -q --python /opt/wan/bin/python {VIDEO_PACKAGES}
+  touch /opt/wan/.complete
 fi
 if [ ! -f {dir}/.complete ]; then
   echo "Downloading {repo}"
-  /opt/wan/bin/hf download {repo} --revision {revision} --local-dir {dir}
+  /opt/wan/bin/python -c "from huggingface_hub import snapshot_download; \
+snapshot_download(repo_id='{repo}', revision='{revision}', local_dir='{dir}')"
   touch {dir}/.complete
 fi
 mkdir -p {JOBS}
@@ -1708,7 +1711,8 @@ mod tests {
     fn video_setup_script_is_valid_and_pinned() {
         use std::io::Write;
         let s = video_setup_script(&VIDEO_MODELS[0]);
-        assert!(s.contains("--revision b8fff7315c768468a5333511427288870b2e9635"));
+        assert!(s.contains("revision='b8fff7315c768468a5333511427288870b2e9635'"));
+        assert!(!s.contains("mv /opt/wan"), "a venv can't be moved");
         assert!(s.contains("torch==2.14.0 diffusers==0.43.0"));
         assert!(s.contains("astral.sh/uv/0.13.9/install.sh"));
         assert!(s.contains("2>&1 9>&- &"));
