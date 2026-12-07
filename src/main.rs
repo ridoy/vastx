@@ -901,17 +901,16 @@ fn cmd_up(model: Option<&str>) -> Result<()> {
     );
     eprintln!("It bills until you run `vastx down {id}`, even if you stop vastx now.");
     let started = std::time::Instant::now();
-    let ready = wait_for_ssh(&vast, id, &key).and_then(|(host, port)| {
-        run_script_retrying(&key, &host, port, &onstart, pick.name()).map(|()| (host, port))
-    });
+    let ready = wait_for_ssh(&vast, id, &key)
+        .and_then(|ssh| ssh.run_script(&onstart, pick.name()).map(|()| ssh));
     match ready {
-        Ok((host, port)) => {
+        Ok(ssh) => {
             eprintln!(
                 "{} is up after {:.0}s.",
                 pick.name(),
                 started.elapsed().as_secs_f64()
             );
-            session(pick, id, &key, &host, port)
+            session(pick, id, &ssh)
         }
         Err(e) => {
             eprintln!("Instance {id} didn't come up: {e:#}");
@@ -930,9 +929,8 @@ fn cmd_up(model: Option<&str>) -> Result<()> {
     }
 }
 
-/// Polls until the instance runs and accepts SSH. The first start pulls the ~10 GB vLLM image,
-/// which can take several minutes on a slow host.
-fn wait_for_ssh(vast: &Vast, id: u64, key: &std::path::Path) -> Result<(String, u16)> {
+/// Polls until the instance runs and accepts SSH.
+fn wait_for_ssh(vast: &Vast, id: u64, key: &std::path::Path) -> Result<Ssh> {
     let now = std::time::Instant::now;
     let deadline = now() + std::time::Duration::from_secs(20 * 60);
     // Status and SSH notes are tracked apart so they don't reprint each other every poll.
@@ -957,7 +955,7 @@ fn wait_for_ssh(vast: &Vast, id: u64, key: &std::path::Path) -> Result<(String, 
         if inst.status == "running" && !inst.ssh.is_empty() {
             let since = *running_since.get_or_insert_with(now);
             let reason = match reachable(key, &inst.ssh)? {
-                Ok(addr) => return Ok(addr),
+                Ok(ssh) => return Ok(ssh),
                 Err(reason) => reason,
             };
             let note = format!("waiting for SSH: {reason}");
@@ -983,17 +981,22 @@ fn wait_for_ssh(vast: &Vast, id: u64, key: &std::path::Path) -> Result<(String, 
 fn reachable(
     key: &std::path::Path,
     addrs: &[(String, u16)],
-) -> Result<std::result::Result<(String, u16), String>> {
+) -> Result<std::result::Result<Ssh, String>> {
     let mut reason = String::from("no SSH address yet");
     for (host, port) in addrs {
-        let out = Command::new("ssh")
-            .args(ssh_command(key, host, *port).into_iter().skip(1))
+        let ssh = Ssh {
+            key: key.to_path_buf(),
+            host: host.clone(),
+            port: *port,
+        };
+        let out = ssh
+            .command()
             .args(["-o", "ConnectTimeout=10", "true"])
             .stdin(std::process::Stdio::null())
             .output()
             .context("running ssh")?;
         if out.status.success() {
-            return Ok(Ok((host.clone(), *port)));
+            return Ok(Ok(ssh));
         }
         // vast prints a welcome banner on stderr; the last line is ssh's actual error.
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1016,36 +1019,108 @@ fn status_note(i: &Instance) -> String {
     }
 }
 
-/// vast reuses host:port pairs across instances, so a stored host key would soon mismatch.
-/// These machines are short-lived and reached by IP from vast's API, so host keys are not kept.
-fn ssh_command(key: &std::path::Path, host: &str, port: u16) -> Vec<String> {
-    [
-        "ssh",
-        "-i",
-        &key.to_string_lossy(),
-        "-p",
-        &port.to_string(),
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "LogLevel=ERROR",
-        "-o",
-        "BatchMode=yes",
-        // Only vastx's key: agent keys tried first can use up the server's auth attempts.
-        "-o",
-        "IdentitiesOnly=yes",
-        // Without keepalives a connection that died (laptop asleep, a dropped NAT mapping) looks
-        // like a quiet one, and vastx waits on it forever. This ends it after about a minute.
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=4",
-        &format!("root@{host}"),
-    ]
-    .map(String::from)
-    .to_vec()
+/// How to reach an instance over SSH, as root, with vastx's key.
+struct Ssh {
+    key: PathBuf,
+    host: String,
+    port: u16,
+}
+
+impl Ssh {
+    /// Options shared by ssh and scp. vast reuses host:port pairs across instances, so a stored
+    /// host key would soon mismatch; these machines are short-lived and found by IP through
+    /// vast's API, so host keys are not kept.
+    fn options(&self) -> Vec<String> {
+        let mut o = vec!["-i".to_string(), self.key.to_string_lossy().into_owned()];
+        for opt in [
+            "StrictHostKeyChecking=no",
+            "UserKnownHostsFile=/dev/null",
+            "LogLevel=ERROR",
+            "BatchMode=yes",
+            // Only vastx's key: agent keys tried first can use up the server's auth attempts.
+            "IdentitiesOnly=yes",
+            // Without keepalives a connection that died (laptop asleep, a dropped NAT mapping)
+            // looks like a quiet one, and vastx waits on it forever. This ends it in about a
+            // minute.
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=4",
+        ] {
+            o.extend(["-o".to_string(), opt.to_string()]);
+        }
+        o
+    }
+
+    /// `ssh` to the instance; callers add the remote command.
+    fn command(&self) -> Command {
+        let mut c = Command::new("ssh");
+        c.args(self.options())
+            .args(["-p", &self.port.to_string(), &format!("root@{}", self.host)]);
+        c
+    }
+
+    /// Runs `command` with `input` on its stdin and returns its stdout.
+    fn run(&self, command: &str, input: &[u8]) -> Result<String> {
+        use std::io::Write;
+        let mut child = self
+            .command()
+            .arg(command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("running ssh")?;
+        child
+            .stdin
+            .take()
+            .context("ssh has no stdin")?
+            .write_all(input)?;
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!("`{command}` failed on the instance ({})", out.status);
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Runs a setup script, showing its output here. The scripts skip finished steps, so when the
+    /// connection drops (ssh exits 255) it's run again and picks up where it stopped.
+    fn run_script(&self, script: &str, what: &str) -> Result<()> {
+        use std::io::Write;
+        for attempt in 1..=3 {
+            let mut child = self
+                .command()
+                .arg("bash -s")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .context("running ssh")?;
+            child
+                .stdin
+                .take()
+                .context("ssh has no stdin")?
+                .write_all(script.as_bytes())?;
+            let status = child.wait()?;
+            match status.code() {
+                Some(0) => return Ok(()),
+                Some(255) if attempt < 3 => eprintln!("  the SSH connection dropped; reconnecting"),
+                _ => bail!("setting up {what} failed ({status})"),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Copies a file from the instance to `local`.
+    fn copy_from(&self, remote: &str, local: &std::path::Path) -> Result<()> {
+        let status = Command::new("scp")
+            .args(self.options())
+            .args(["-q", "-P", &self.port.to_string()])
+            .arg(format!("root@{}:{remote}", self.host))
+            .arg(local)
+            .status()
+            .context("running scp")?;
+        if !status.success() {
+            bail!("copying {remote} failed ({status})");
+        }
+        Ok(())
+    }
 }
 
 // --- serving ---
@@ -1092,74 +1167,21 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
     s
 }
 
-/// Runs a setup script on the instance, showing its progress in this terminal.
-fn run_script(
-    key: &std::path::Path,
-    host: &str,
-    port: u16,
-    script: &str,
-    what: &str,
-) -> Result<()> {
-    use std::io::Write;
-    let mut child = Command::new("ssh")
-        .args(ssh_command(key, host, port).into_iter().skip(1))
-        .arg("bash -s")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .context("running ssh")?;
-    child
-        .stdin
-        .take()
-        .context("ssh has no stdin")?
-        .write_all(script.as_bytes())?;
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("setting up {what} failed ({status})");
-    }
-    Ok(())
-}
-
-/// `run_script`, run again when the SSH connection drops (ssh exits 255). The script skips
-/// finished steps, so a rerun picks up where the dropped one stopped.
-fn run_script_retrying(
-    key: &std::path::Path,
-    host: &str,
-    port: u16,
-    script: &str,
-    what: &str,
-) -> Result<()> {
-    for attempt in 1..=3 {
-        match run_script(key, host, port, script, what) {
-            Err(e) if attempt < 3 && e.to_string().contains("exit status: 255") => {
-                eprintln!("  the SSH connection dropped; reconnecting");
-            }
-            other => return other,
-        }
-    }
-    unreachable!()
-}
-
 /// The interactive part once a model is up: chat for text models, prompts to videos for video.
-fn session(pick: Pick, id: u64, key: &std::path::Path, host: &str, port: u16) -> Result<()> {
+fn session(pick: Pick, id: u64, ssh: &Ssh) -> Result<()> {
     match pick {
-        Pick::Text(m) => tunnel(m, id, key, host, port),
-        Pick::Video(v) => video_session(v, id, key, host, port),
+        Pick::Text(m) => tunnel(m, id, ssh),
+        Pick::Video(v) => video_session(v, id, ssh),
     }
 }
 
 /// Forwards llama-server to a free local port and opens a chat on it. The tunnel closes
 /// when the chat ends; the instance keeps running.
-fn tunnel(m: &Model, id: u64, key: &std::path::Path, host: &str, port: u16) -> Result<()> {
+fn tunnel(m: &Model, id: u64, ssh: &Ssh) -> Result<()> {
     let local = free_port(REMOTE_PORT)?;
-    let mut child = Command::new("ssh")
-        .args(ssh_command(key, host, port).into_iter().skip(1))
-        .args([
-            "-N",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ServerAliveInterval=30",
-        ])
+    let mut child = ssh
+        .command()
+        .args(["-N", "-o", "ExitOnForwardFailure=yes"])
         .args(["-L", &format!("{local}:127.0.0.1:{REMOTE_PORT}")])
         // The chat reads the keyboard, so ssh mustn't.
         .stdin(std::process::Stdio::null())
@@ -1249,15 +1271,15 @@ fn cmd_connect(id: u64) -> Result<()> {
         )
     })?;
     let key = ensure_ssh_key(&vast)?;
-    let (host, port) = reachable(&key, &inst.ssh)?.map_err(|reason| {
+    let ssh = reachable(&key, &inst.ssh)?.map_err(|reason| {
         anyhow::anyhow!(
             "instance {id} isn't reachable over SSH ({}: {reason})",
             inst.status
         )
     })?;
     let (_, script) = plan(pick)?;
-    run_script_retrying(&key, &host, port, &script, pick.name())?;
-    session(pick, id, &key, &host, port)
+    ssh.run_script(&script, pick.name())?;
+    session(pick, id, &ssh)
 }
 
 // --- video ---
@@ -1290,75 +1312,17 @@ fn video_setup_script(v: &VideoModel) -> String {
     )
 }
 
-/// Runs `command` on the instance with `input` on its stdin and returns its stdout.
-fn remote(
-    key: &std::path::Path,
-    host: &str,
-    port: u16,
-    command: &str,
-    input: &[u8],
-) -> Result<String> {
-    use std::io::Write;
-    let mut child = Command::new("ssh")
-        .args(ssh_command(key, host, port).into_iter().skip(1))
-        .arg(command)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("running ssh")?;
-    child
-        .stdin
-        .take()
-        .context("ssh has no stdin")?
-        .write_all(input)?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!("`{command}` failed on the instance ({})", out.status);
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// Copies the instance's `<job>.mp4` into the current directory and marks it collected.
-fn fetch_video(
-    key: &std::path::Path,
-    host: &str,
-    port: u16,
-    id: u64,
-    job: &str,
-) -> Result<PathBuf> {
+fn fetch_video(ssh: &Ssh, id: u64, job: &str) -> Result<PathBuf> {
     let local = PathBuf::from(format!("vastx-{id}-{job}.mp4"));
-    let mut scp = ssh_command(key, host, port);
-    scp[0] = "scp".into();
-    // scp takes the port as -P; ssh_command's last item is the user@host target.
-    let target = scp.pop().context("empty ssh command")?;
-    let p = scp.iter().position(|a| a == "-p").context("no port flag")?;
-    scp[p] = "-P".into();
-    let status = Command::new(&scp[0])
-        .args(&scp[1..])
-        .args(["-q", &format!("{target}:{JOBS}/{job}.mp4")])
-        .arg(&local)
-        .status()
-        .context("running scp")?;
-    if !status.success() {
-        bail!("copying {job}.mp4 failed ({status})");
-    }
-    remote(
-        key,
-        host,
-        port,
-        &format!("touch {JOBS}/{job}.collected"),
-        b"",
-    )?;
+    ssh.copy_from(&format!("{JOBS}/{job}.mp4"), &local)?;
+    ssh.run(&format!("touch {JOBS}/{job}.collected"), b"")?;
     Ok(local)
 }
 
 /// Finished videos the instance holds that haven't been copied here yet.
-fn uncollected(key: &std::path::Path, host: &str, port: u16) -> Result<Vec<String>> {
-    let out = remote(
-        key,
-        host,
-        port,
+fn uncollected(ssh: &Ssh) -> Result<Vec<String>> {
+    let out = ssh.run(
         &format!(
             "cd {JOBS} && for f in *.mp4; do j=${{f%.mp4}}; \
              case $j in *.tmp) continue;; esac; \
@@ -1371,16 +1335,10 @@ fn uncollected(key: &std::path::Path, host: &str, port: u16) -> Result<Vec<Strin
 
 /// Reads prompts and turns each into a video on the instance, copying the result here. Jobs
 /// keep running on the instance if this stops; `vastx connect` collects them later.
-fn video_session(
-    v: &VideoModel,
-    id: u64,
-    key: &std::path::Path,
-    host: &str,
-    port: u16,
-) -> Result<()> {
+fn video_session(v: &VideoModel, id: u64, ssh: &Ssh) -> Result<()> {
     use std::io::BufRead;
-    for job in uncollected(key, host, port)? {
-        let path = fetch_video(key, host, port, id, &job)?;
+    for job in uncollected(ssh)? {
+        let path = fetch_video(ssh, id, &job)?;
         eprintln!("Collected a finished video: {}", path.display());
     }
     eprintln!(
@@ -1405,16 +1363,13 @@ fn video_session(
             .as_secs()
             .to_string();
         // Written under a temporary name and renamed, so the worker never reads half a prompt.
-        remote(
-            key,
-            host,
-            port,
+        ssh.run(
             &format!("cat > {JOBS}/{job}.tmp && mv {JOBS}/{job}.tmp {JOBS}/{job}.prompt"),
             prompt.as_bytes(),
         )?;
-        match wait_for_video(key, host, port, &job)? {
+        match wait_for_video(ssh, &job)? {
             Ok(()) => {
-                let path = fetch_video(key, host, port, id, &job)?;
+                let path = fetch_video(ssh, id, &job)?;
                 eprintln!("\rSaved {}{}\n", path.display(), " ".repeat(30));
             }
             Err(err) => eprintln!("\rThat video failed:\n{err}\n"),
@@ -1423,12 +1378,7 @@ fn video_session(
 }
 
 /// Shows the job's progress until it finishes. Err carries the worker's error text.
-fn wait_for_video(
-    key: &std::path::Path,
-    host: &str,
-    port: u16,
-    job: &str,
-) -> Result<std::result::Result<(), String>> {
+fn wait_for_video(ssh: &Ssh, job: &str) -> Result<std::result::Result<(), String>> {
     let check = format!(
         "cd {JOBS} && if [ -f {job}.mp4 ]; then echo done; \
          elif [ -f {job}.error ]; then echo error; cat {job}.error; \
@@ -1436,7 +1386,7 @@ fn wait_for_video(
     );
     let started = std::time::Instant::now();
     loop {
-        let out = remote(key, host, port, &check, b"")?;
+        let out = ssh.run(&check, b"")?;
         match out.lines().next().unwrap_or("") {
             "done" => return Ok(Ok(())),
             "error" => return Ok(Err(out.lines().skip(1).collect::<Vec<_>>().join("\n"))),
@@ -1668,6 +1618,22 @@ mod tests {
         assert!(matches!(Pick::find("qwen3-8b"), Some(Pick::Text(_))));
         assert!(matches!(Pick::find("wan2.2-ti2v-5b"), Some(Pick::Video(_))));
         assert!(Pick::find("nope").is_none());
+    }
+
+    #[test]
+    fn ssh_command_has_key_keepalive_port_and_target() {
+        let ssh = Ssh {
+            key: "/k".into(),
+            host: "1.2.3.4".into(),
+            port: 2222,
+        };
+        let cmd = ssh.command();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(cmd.get_program(), "ssh");
+        assert_eq!(&args[..2], ["-i", "/k"]);
+        assert!(args.contains(&"ServerAliveInterval=15".into()));
+        assert!(args.contains(&"IdentitiesOnly=yes".into()));
+        assert_eq!(&args[args.len() - 3..], ["-p", "2222", "root@1.2.3.4"]);
     }
 
     #[test]
