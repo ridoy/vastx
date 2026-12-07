@@ -902,7 +902,7 @@ fn cmd_up(model: Option<&str>) -> Result<()> {
     eprintln!("It bills until you run `vastx down {id}`, even if you stop vastx now.");
     let started = std::time::Instant::now();
     let ready = wait_for_ssh(&vast, id, &key).and_then(|(host, port)| {
-        run_script(&key, &host, port, &onstart, pick.name()).map(|()| (host, port))
+        run_script_retrying(&key, &host, port, &onstart, pick.name()).map(|()| (host, port))
     });
     match ready {
         Ok((host, port)) => {
@@ -1036,6 +1036,12 @@ fn ssh_command(key: &std::path::Path, host: &str, port: u16) -> Vec<String> {
         // Only vastx's key: agent keys tried first can use up the server's auth attempts.
         "-o",
         "IdentitiesOnly=yes",
+        // Without keepalives a connection that died (laptop asleep, a dropped NAT mapping) looks
+        // like a quiet one, and vastx waits on it forever. This ends it after about a minute.
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
         &format!("root@{host}"),
     ]
     .map(String::from)
@@ -1134,6 +1140,26 @@ fn run_script(
         bail!("setting up {what} failed ({status})");
     }
     Ok(())
+}
+
+/// `run_script`, run again when the SSH connection drops (ssh exits 255). The script skips
+/// finished steps, so a rerun picks up where the dropped one stopped.
+fn run_script_retrying(
+    key: &std::path::Path,
+    host: &str,
+    port: u16,
+    script: &str,
+    what: &str,
+) -> Result<()> {
+    for attempt in 1..=3 {
+        match run_script(key, host, port, script, what) {
+            Err(e) if attempt < 3 && e.to_string().contains("exit status: 255") => {
+                eprintln!("  the SSH connection dropped; reconnecting");
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
 }
 
 /// The interactive part once a model is up: chat for text models, prompts to videos for video.
@@ -1253,7 +1279,7 @@ fn cmd_connect(id: u64) -> Result<()> {
         )
     })?;
     let (_, script) = plan(pick)?;
-    run_script(&key, &host, port, &script, pick.name())?;
+    run_script_retrying(&key, &host, port, &script, pick.name())?;
     session(pick, id, &key, &host, port)
 }
 
@@ -1270,6 +1296,9 @@ const JOBS: &str = "/workspace/jobs";
 /// `<job>.mp4`, writing `<job>.progress` as it goes and `<job>.error` if a job fails.
 const VIDEO_WORKER: &str = r#"import glob, os, sys, time, traceback
 
+# Must be set before torch loads. Cuts fragmentation, which otherwise leaves the decode short.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 from diffusers import AutoencoderKLWan, WanPipeline
 from diffusers.utils import export_to_video
@@ -1282,6 +1311,9 @@ pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
 # Only the part of the pipeline in use sits on the GPU, so the 5B model and its 11 GB text
 # encoder fit a 24 GB card.
 pipe.enable_model_cpu_offload()
+# Decoding 121 frames at 1280x704 in one go needs more memory than a 24 GB card has left after
+# sampling; in tiles it fits.
+pipe.vae.enable_tiling()
 open(f"{jobs}/READY", "w").close()
 
 STEPS = 50
@@ -1358,8 +1390,14 @@ snapshot_download(repo_id='{repo}', revision='{revision}', local_dir='{dir}')"
   touch {dir}/.complete
 fi
 mkdir -p {JOBS}
-cat > /opt/wan/worker.py <<'VASTX_WORKER'
+cat > /opt/wan/worker.py.new <<'VASTX_WORKER'
 {VIDEO_WORKER}VASTX_WORKER
+# A newer vastx may bring a changed worker; a running old one is stopped so the new one starts.
+if ! cmp -s /opt/wan/worker.py.new /opt/wan/worker.py; then
+  mv /opt/wan/worker.py.new /opt/wan/worker.py
+  kill "$(cat {JOBS}/worker.pid 2>/dev/null)" 2>/dev/null || true
+  rm -f {JOBS}/READY
+fi
 if [ ! -f {JOBS}/READY ] || ! kill -0 "$(cat {JOBS}/worker.pid 2>/dev/null)" 2>/dev/null; then
   echo "Loading the model"
   rm -f {JOBS}/READY
@@ -1716,6 +1754,8 @@ mod tests {
         assert!(s.contains("torch==2.14.0 diffusers==0.43.0"));
         assert!(s.contains("astral.sh/uv/0.13.9/install.sh"));
         assert!(s.contains("2>&1 9>&- &"));
+        assert!(s.contains("cmp -s /opt/wan/worker.py.new /opt/wan/worker.py"));
+        assert!(VIDEO_WORKER.contains("pipe.vae.enable_tiling()"));
         let mut child = Command::new("bash")
             .arg("-n")
             .stdin(std::process::Stdio::piped())
