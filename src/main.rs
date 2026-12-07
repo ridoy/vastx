@@ -426,6 +426,19 @@ mod vast {
     use std::fmt;
 
     const API: &str = "https://console.vast.ai/api/v0";
+    const API_V1: &str = "https://console.vast.ai/api/v1";
+
+    /// Percent-encodes everything but unreserved characters, for a query parameter value.
+    pub(super) fn query_escape(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
     /// A bare image starts in about 30 s; vastx installs llama.cpp itself (see `setup_script`).
     pub const IMAGE: &str = "ubuntu:24.04";
     const BILLING_PAGE: &str = "https://console.vast.ai/billing/";
@@ -483,13 +496,27 @@ mod vast {
 
         /// The instances vastx created on this account.
         pub fn instances(&self) -> Result<Vec<Instance>> {
-            let res = self.get("/instances/?owner=me")?;
-            Ok(res["instances"]
-                .as_array()
-                .context("vast.ai returned no instances list")?
-                .iter()
-                .filter_map(Instance::parse)
-                .collect())
+            // v0's instance list was retired (it answers 410 Gone); v1 returns pages.
+            let mut all = vec![];
+            let mut after: Option<String> = None;
+            loop {
+                let mut url = format!("{API_V1}/instances/?limit=100");
+                if let Some(t) = &after {
+                    url.push_str(&format!("&after_token={}", query_escape(t)));
+                }
+                let res = self.http.get(&url)?;
+                all.extend(
+                    res["instances"]
+                        .as_array()
+                        .context("vast.ai returned no instances list")?
+                        .iter()
+                        .filter_map(Instance::parse),
+                );
+                match res["next_token"].as_str() {
+                    Some(t) if !t.is_empty() => after = Some(t.to_string()),
+                    _ => return Ok(all),
+                }
+            }
         }
 
         pub fn instance(&self, id: u64) -> Result<Option<Instance>> {
@@ -1241,6 +1268,12 @@ mod tests {
                 .unwrap();
             assert!(child.wait().unwrap().success(), "{}", m.name);
         }
+    }
+
+    #[test]
+    fn escapes_query_values() {
+        assert_eq!(vast::query_escape("ab-c_1.~"), "ab-c_1.~");
+        assert_eq!(vast::query_escape("a+b/c="), "a%2Bb%2Fc%3D");
     }
 
     #[test]
