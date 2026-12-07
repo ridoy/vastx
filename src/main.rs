@@ -112,6 +112,81 @@ impl Model {
     }
 }
 
+/// Video models run with Diffusers instead of llama.cpp: a worker on the instance loads the
+/// pipeline once and turns each prompt into an mp4 that vastx copies back over SSH.
+struct VideoModel {
+    name: &'static str,
+    /// Diffusers-format repo, pinned so an upstream change can't break a deployment.
+    repo: &'static str,
+    revision: &'static str,
+    license: &'static str,
+}
+
+const VIDEO_MODELS: [VideoModel; 1] = [VideoModel {
+    // Text (or image) to 720p video; the cheapest Wan model that's worth using. With CPU
+    // offload it fits a 24 GB card.
+    name: "wan2.2-ti2v-5b",
+    repo: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+    revision: "b8fff7315c768468a5333511427288870b2e9635",
+    license: "apache-2.0",
+}];
+
+/// GPU memory a 24 GB card reports (an RTX 4090 shows 24564 MiB, an L4 23034).
+const VIDEO_GPU_MIB: u64 = 23_000;
+
+impl VideoModel {
+    /// Bytes in the repo at the pinned revision, which is what the instance downloads.
+    fn size(&self, hf: &Http) -> Result<u64> {
+        let tree = hf.get(&format!(
+            "{HF}/api/models/{}/tree/{}?recursive=true",
+            self.repo, self.revision
+        ))?;
+        Ok(tree
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["type"] == "file")
+            .filter_map(|e| e["size"].as_u64())
+            .sum())
+    }
+}
+
+/// A model from either list.
+#[derive(Clone, Copy)]
+enum Pick {
+    Text(&'static Model),
+    Video(&'static VideoModel),
+}
+
+impl Pick {
+    fn name(self) -> &'static str {
+        match self {
+            Pick::Text(m) => m.name,
+            Pick::Video(v) => v.name,
+        }
+    }
+
+    fn find(name: &str) -> Option<Pick> {
+        MODELS
+            .iter()
+            .find(|m| m.name == name)
+            .map(Pick::Text)
+            .or_else(|| {
+                VIDEO_MODELS
+                    .iter()
+                    .find(|v| v.name == name)
+                    .map(Pick::Video)
+            })
+    }
+
+    fn all() -> impl Iterator<Item = Pick> {
+        MODELS
+            .iter()
+            .map(Pick::Text)
+            .chain(VIDEO_MODELS.iter().map(Pick::Video))
+    }
+}
+
 /// What vastx needs to know about a model before renting a GPU for it.
 #[derive(Debug, PartialEq)]
 struct ModelInfo {
@@ -208,6 +283,16 @@ fn cmd_models() -> Result<()> {
             m.license,
             m.gguf_repo,
             m.gguf_file
+        );
+    }
+    for v in &VIDEO_MODELS {
+        println!(
+            "{:<16} {:>6.1}GB {:>7.1}GB  {:<11} {} (text to video)",
+            v.name,
+            v.size(&hf)? as f64 / GIB,
+            VIDEO_GPU_MIB as f64 / 1024.0,
+            v.license,
+            v.repo
         );
     }
     Ok(())
@@ -520,6 +605,12 @@ mod vast {
     pub struct Need {
         pub gpu_ram_mib: u64,
         pub disk_gb: u64,
+        pub cpu_ram_mib: u64,
+        pub inet_down_mbps: u64,
+        /// Cap on the host's price per GB downloaded, which `dph` doesn't include.
+        pub max_download_cost: Option<f64>,
+        /// Newest CUDA the host's driver must support.
+        pub cuda: f64,
     }
 
     pub(super) fn offer_query(need: &Need) -> Value {
@@ -529,17 +620,20 @@ mod vast {
             "rentable": {"eq": true},
             "rented": {"eq": false},
             "num_gpus": {"eq": 1},
+            // The llama.cpp and PyTorch builds vastx installs are x86 (GB10 hosts are ARM).
+            "cpu_arch": {"eq": "amd64"},
             "gpu_ram": {"gte": need.gpu_ram_mib},
             "disk_space": {"gte": need.disk_gb},
+            "cpu_ram": {"gte": need.cpu_ram_mib},
             // Weights come over the network, so a slow link wastes paid GPU time.
-            "inet_down": {"gte": 500},
+            "inet_down": {"gte": need.inet_down_mbps},
+            "inet_down_cost": {"lte": need.max_download_cost.unwrap_or(1.0)},
             "reliability": {"gte": 0.98},
             // Hosts in China usually can't reach Docker Hub or Hugging Face.
             "geolocation": {"notin": ["CN"]},
             // Ampere or newer: fast fp16 and a GPU recent enough for any engine vastx adds.
             "compute_cap": {"gte": 800},
-            // Driver new enough for llama.cpp's CUDA 12.8 build.
-            "cuda_max_good": {"gte": 12.8},
+            "cuda_max_good": {"gte": need.cuda},
             "order": [["dph_total", "asc"]],
             "type": "on-demand",
             "limit": 50,
@@ -657,23 +751,27 @@ use vast::{Instance, Need, Offer, Vast};
 
 // --- choosing a model and a GPU ---
 
-fn pick_model(name: Option<&str>) -> Result<&'static Model> {
+fn pick_model(name: Option<&str>) -> Result<Pick> {
     if let Some(name) = name {
-        return MODELS.iter().find(|m| m.name == name).with_context(|| {
-            let names: Vec<_> = MODELS.iter().map(|m| m.name).collect();
+        return Pick::find(name).with_context(|| {
+            let names: Vec<_> = Pick::all().map(Pick::name).collect();
             format!("unknown model {name:?}; choose one of {}", names.join(", "))
         });
     }
-    let items: Vec<String> = MODELS
+    let picks: Vec<Pick> = Pick::all().collect();
+    let items: Vec<String> = picks
         .iter()
-        .map(|m| format!("{:<16} {}", m.name, m.base_repo))
+        .map(|p| match p {
+            Pick::Text(m) => format!("{:<16} {}", m.name, m.base_repo),
+            Pick::Video(v) => format!("{:<16} {} (text to video)", v.name, v.repo),
+        })
         .collect();
     let i = dialoguer::Select::new()
         .with_prompt("Model")
         .items(&items)
         .default(0)
         .interact()?;
-    Ok(&MODELS[i])
+    Ok(picks[i])
 }
 
 /// Disk to allocate: the weights plus room for the OS and llama.cpp (about 1 GB).
@@ -681,24 +779,51 @@ fn disk_gb(info: &ModelInfo) -> u64 {
     info.weight_bytes.div_ceil(1_000_000_000) + 10
 }
 
-fn pick_offer(vast: &Vast, model: &Model) -> Result<(Offer, Need, ModelInfo)> {
-    let info = ModelInfo::fetch(&Http::new(env::var("HF_TOKEN").ok(), true), model)?;
-    let need = Need {
-        gpu_ram_mib: info.vram_bytes().div_ceil(1 << 20),
-        disk_gb: disk_gb(&info),
-    };
+/// What to rent for `pick`, and the setup script that runs when the instance boots.
+fn plan(pick: Pick) -> Result<(Need, String)> {
+    let hf = Http::new(env::var("HF_TOKEN").ok(), true);
+    Ok(match pick {
+        Pick::Text(m) => {
+            let info = ModelInfo::fetch(&hf, m)?;
+            let need = Need {
+                gpu_ram_mib: info.vram_bytes().div_ceil(1 << 20),
+                disk_gb: disk_gb(&info),
+                cpu_ram_mib: 0,
+                inet_down_mbps: 500,
+                max_download_cost: None,
+                // llama.cpp's CUDA 12.8 build.
+                cuda: 12.8,
+            };
+            (need, setup_script(m, info.context()))
+        }
+        Pick::Video(v) => (video_need(v.size(&hf)?), video_setup_script(v)),
+    })
+}
+
+/// A 24 GB GPU, room for the weights plus PyTorch and its caches (about 25 GB), RAM to hold the
+/// parts of the pipeline that aren't on the GPU, and a fast, cheap link: the download is tens
+/// of GB, and some hosts charge more for it than for an hour of the GPU.
+fn video_need(weight_bytes: u64) -> Need {
+    Need {
+        gpu_ram_mib: VIDEO_GPU_MIB,
+        disk_gb: weight_bytes.div_ceil(1_000_000_000) + 30,
+        cpu_ram_mib: 32_000,
+        inet_down_mbps: 2000,
+        max_download_cost: Some(0.005),
+        // PyTorch's CUDA 13.0 build.
+        cuda: 13.0,
+    }
+}
+
+fn pick_offer(vast: &Vast, name: &str, need: &Need) -> Result<Offer> {
     eprintln!(
-        "{} needs {:.1} GB of GPU memory and {} GB of disk.",
-        model.name,
-        info.vram_bytes() as f64 / GIB,
+        "{name} needs {:.1} GB of GPU memory and {} GB of disk.",
+        need.gpu_ram_mib as f64 / 1024.0,
         need.disk_gb
     );
-    let offers = vast.offers(&need)?;
+    let offers = vast.offers(need)?;
     if offers.is_empty() {
-        bail!(
-            "no vast.ai offers fit {} right now; try again in a few minutes",
-            model.name
-        );
+        bail!("no vast.ai offers fit {name} right now; try again in a few minutes");
     }
     let shown = &offers[..offers.len().min(5)];
     let i = dialoguer::Select::new()
@@ -706,7 +831,7 @@ fn pick_offer(vast: &Vast, model: &Model) -> Result<(Offer, Need, ModelInfo)> {
         .items(shown)
         .default(0)
         .interact()?;
-    Ok((shown[i].clone(), need, info))
+    Ok(shown[i].clone())
 }
 
 fn require_login() -> Result<Config> {
@@ -718,11 +843,16 @@ fn require_login() -> Result<Config> {
 
 fn cmd_gpus(model: Option<&str>) -> Result<()> {
     let config = require_login()?;
-    let model = pick_model(model)?;
-    let (offer, _, _) = pick_offer(&Vast::new(config.vast_api_key), model)?;
+    let pick = pick_model(model)?;
+    let (need, _) = plan(pick)?;
+    let offer = pick_offer(&Vast::new(config.vast_api_key), pick.name(), &need)?;
     eprintln!(
         "Picked {} in {} at ${:.3}/hr (offer {}). Rent it with `vastx up {}`.",
-        offer.gpu_name, offer.location, offer.dph, offer.id, model.name
+        offer.gpu_name,
+        offer.location,
+        offer.dph,
+        offer.id,
+        pick.name()
     );
     Ok(())
 }
@@ -732,28 +862,29 @@ fn cmd_gpus(model: Option<&str>) -> Result<()> {
 fn cmd_up(model: Option<&str>) -> Result<()> {
     let config = require_login()?;
     let vast = Vast::new(config.vast_api_key.clone());
-    let model = pick_model(model)?;
-    let (offer, need, info) = pick_offer(&vast, model)?;
+    let pick = pick_model(model)?;
+    let (need, onstart) = plan(pick)?;
+    let offer = pick_offer(&vast, pick.name(), &need)?;
     let key = ensure_ssh_key(&vast)?;
     // Setup starts when the container boots, so the downloads overlap the wait for SSH.
-    let onstart = setup_script(model, info.context());
-    let id = vast.rent(&offer, model.name, need.disk_gb, &onstart)?;
+    let id = vast.rent(&offer, pick.name(), need.disk_gb, &onstart)?;
     eprintln!(
         "Rented instance {id}: {} in {} at ${:.3}/hr.",
         offer.gpu_name, offer.location, offer.dph
     );
     eprintln!("It bills until you run `vastx down {id}`, even if you stop vastx now.");
     let started = std::time::Instant::now();
-    let ready = wait_for_ssh(&vast, id, &key)
-        .and_then(|(host, port)| setup(model, &key, &host, port).map(|()| (host, port)));
+    let ready = wait_for_ssh(&vast, id, &key).and_then(|(host, port)| {
+        run_script(&key, &host, port, &onstart, pick.name()).map(|()| (host, port))
+    });
     match ready {
         Ok((host, port)) => {
             eprintln!(
                 "{} is up after {:.0}s.",
-                model.name,
+                pick.name(),
                 started.elapsed().as_secs_f64()
             );
-            tunnel(model, id, &key, &host, port)
+            session(pick, id, &key, &host, port)
         }
         Err(e) => {
             eprintln!("Instance {id} didn't come up: {e:#}");
@@ -951,10 +1082,15 @@ fi
     )
 }
 
-/// Runs `setup_script` on the instance, showing its progress in this terminal.
-fn setup(m: &Model, key: &std::path::Path, host: &str, port: u16) -> Result<()> {
+/// Runs a setup script on the instance, showing its progress in this terminal.
+fn run_script(
+    key: &std::path::Path,
+    host: &str,
+    port: u16,
+    script: &str,
+    what: &str,
+) -> Result<()> {
     use std::io::Write;
-    let info = ModelInfo::fetch(&Http::new(env::var("HF_TOKEN").ok(), true), m)?;
     let mut child = Command::new("ssh")
         .args(ssh_command(key, host, port).into_iter().skip(1))
         .arg("bash -s")
@@ -965,12 +1101,20 @@ fn setup(m: &Model, key: &std::path::Path, host: &str, port: u16) -> Result<()> 
         .stdin
         .take()
         .context("ssh has no stdin")?
-        .write_all(setup_script(m, info.context()).as_bytes())?;
+        .write_all(script.as_bytes())?;
     let status = child.wait()?;
     if !status.success() {
-        bail!("setting up {} failed ({status})", m.name);
+        bail!("setting up {what} failed ({status})");
     }
     Ok(())
+}
+
+/// The interactive part once a model is up: chat for text models, prompts to videos for video.
+fn session(pick: Pick, id: u64, key: &std::path::Path, host: &str, port: u16) -> Result<()> {
+    match pick {
+        Pick::Text(m) => tunnel(m, id, key, host, port),
+        Pick::Video(v) => video_session(v, id, key, host, port),
+    }
 }
 
 /// Forwards llama-server to a free local port and opens a chat on it. The tunnel closes
@@ -1068,15 +1212,12 @@ fn cmd_connect(id: u64) -> Result<()> {
     let inst = vast
         .instance(id)?
         .with_context(|| format!("no vastx instance {id}; `vastx ps` lists them"))?;
-    let model = MODELS
-        .iter()
-        .find(|m| m.name == inst.model)
-        .with_context(|| {
-            format!(
-                "instance {id} runs {}, which vastx doesn't know",
-                inst.model
-            )
-        })?;
+    let pick = Pick::find(&inst.model).with_context(|| {
+        format!(
+            "instance {id} runs {}, which vastx doesn't know",
+            inst.model
+        )
+    })?;
     let key = ensure_ssh_key(&vast)?;
     let (host, port) = reachable(&key, &inst.ssh)?.map_err(|reason| {
         anyhow::anyhow!(
@@ -1084,8 +1225,288 @@ fn cmd_connect(id: u64) -> Result<()> {
             inst.status
         )
     })?;
-    setup(model, &key, &host, port)?;
-    tunnel(model, id, &key, &host, port)
+    let (_, script) = plan(pick)?;
+    run_script(&key, &host, port, &script, pick.name())?;
+    session(pick, id, &key, &host, port)
+}
+
+// --- video ---
+
+/// Pinned so a new release can't change what gets installed.
+const UV_VERSION: &str = "0.13.9";
+const VIDEO_PACKAGES: &str = "torch==2.14.0 diffusers==0.43.0 transformers==5.24.0 \
+    accelerate==1.16.0 huggingface_hub==2.4.0 ftfy==6.3.1 imageio==2.38.2 imageio-ffmpeg==0.8.1";
+/// Where the worker looks for prompts and leaves videos.
+const JOBS: &str = "/workspace/jobs";
+
+/// Runs on the instance: loads the pipeline once, then turns each `<job>.prompt` in JOBS into
+/// `<job>.mp4`, writing `<job>.progress` as it goes and `<job>.error` if a job fails.
+const VIDEO_WORKER: &str = r#"import glob, os, sys, time, traceback
+
+import torch
+from diffusers import AutoencoderKLWan, WanPipeline
+from diffusers.utils import export_to_video
+
+model, jobs = sys.argv[1], sys.argv[2]
+with open(f"{jobs}/worker.pid", "w") as f:
+    f.write(str(os.getpid()))
+vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch.float32)
+pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
+# Only the part of the pipeline in use sits on the GPU, so the 5B model and its 11 GB text
+# encoder fit a 24 GB card.
+pipe.enable_model_cpu_offload()
+open(f"{jobs}/READY", "w").close()
+
+STEPS = 50
+while True:
+    for prompt_file in sorted(glob.glob(f"{jobs}/*.prompt")):
+        job = prompt_file[: -len(".prompt")]
+
+        def progress(_pipe, step, _t, kwargs):
+            with open(f"{job}.progress", "w") as f:
+                f.write(f"step {step + 1}/{STEPS}")
+            return kwargs
+
+        try:
+            with open(prompt_file) as f:
+                prompt = f.read().strip()
+            with open(f"{job}.progress", "w") as f:
+                f.write("encoding the prompt")
+            frames = pipe(
+                prompt=prompt,
+                height=704,
+                width=1280,
+                num_frames=121,
+                num_inference_steps=STEPS,
+                guidance_scale=5.0,
+                callback_on_step_end=progress,
+            ).frames[0]
+            with open(f"{job}.progress", "w") as f:
+                f.write("writing the video")
+            export_to_video(frames, f"{job}.tmp.mp4", fps=24)
+            os.rename(f"{job}.tmp.mp4", f"{job}.mp4")
+        except Exception:
+            with open(f"{job}.error", "w") as f:
+                f.write(traceback.format_exc()[-2000:])
+        os.remove(prompt_file)
+    time.sleep(1)
+"#;
+
+/// Like `setup_script`, for a video model: installs uv, PyTorch and Diffusers, downloads the
+/// weights and starts the worker. Same lock, so the boot run and vastx's SSH run don't collide.
+fn video_setup_script(v: &VideoModel) -> String {
+    let dir = format!("/workspace/models/{}", v.name);
+    format!(
+        r#"set -euo pipefail
+exec 9>/tmp/vastx-setup.lock
+if ! flock -n 9; then
+  echo "Setup started when the instance booted; waiting for it to finish"
+  until flock -n 9; do
+    [ -d {dir} ] && printf '\r  downloaded %s ' "$(du -sh {dir} 2>/dev/null | cut -f1)"
+    sleep 2
+  done
+  echo
+fi
+export DEBIAN_FRONTEND=noninteractive PATH=/root/.local/bin:$PATH
+if ! command -v curl >/dev/null; then
+  echo "Installing system packages"
+  apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+fi
+if ! command -v uv >/dev/null; then
+  echo "Installing uv {UV_VERSION}"
+  curl -LsSf https://astral.sh/uv/{UV_VERSION}/install.sh | sh >/dev/null
+fi
+if [ ! -x /opt/wan/bin/python ]; then
+  echo "Installing PyTorch and Diffusers"
+  uv venv -q /opt/wan.tmp --python 3.12
+  uv pip install -q --python /opt/wan.tmp/bin/python {VIDEO_PACKAGES}
+  mv /opt/wan.tmp /opt/wan
+fi
+if [ ! -f {dir}/.complete ]; then
+  echo "Downloading {repo}"
+  /opt/wan/bin/hf download {repo} --revision {revision} --local-dir {dir}
+  touch {dir}/.complete
+fi
+mkdir -p {JOBS}
+cat > /opt/wan/worker.py <<'VASTX_WORKER'
+{VIDEO_WORKER}VASTX_WORKER
+if [ ! -f {JOBS}/READY ] || ! kill -0 "$(cat {JOBS}/worker.pid 2>/dev/null)" 2>/dev/null; then
+  echo "Loading the model"
+  rm -f {JOBS}/READY
+  nohup /opt/wan/bin/python /opt/wan/worker.py {dir} {JOBS} >/workspace/worker.log 2>&1 9>&- &
+  for _ in $(seq 1 1200); do
+    [ -f {JOBS}/READY ] && exit 0
+    kill -0 $! 2>/dev/null || break
+    sleep 0.5
+  done
+  echo "The video worker didn't start; last lines of /workspace/worker.log:" >&2
+  tail -20 /workspace/worker.log >&2
+  exit 1
+fi
+"#,
+        repo = v.repo,
+        revision = v.revision,
+    )
+}
+
+/// Runs `command` on the instance with `input` on its stdin and returns its stdout.
+fn remote(
+    key: &std::path::Path,
+    host: &str,
+    port: u16,
+    command: &str,
+    input: &[u8],
+) -> Result<String> {
+    use std::io::Write;
+    let mut child = Command::new("ssh")
+        .args(ssh_command(key, host, port).into_iter().skip(1))
+        .arg(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("running ssh")?;
+    child
+        .stdin
+        .take()
+        .context("ssh has no stdin")?
+        .write_all(input)?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("`{command}` failed on the instance ({})", out.status);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Copies the instance's `<job>.mp4` into the current directory and marks it collected.
+fn fetch_video(
+    key: &std::path::Path,
+    host: &str,
+    port: u16,
+    id: u64,
+    job: &str,
+) -> Result<PathBuf> {
+    let local = PathBuf::from(format!("vastx-{id}-{job}.mp4"));
+    let mut scp = ssh_command(key, host, port);
+    scp[0] = "scp".into();
+    // scp takes the port as -P; ssh_command's last item is the user@host target.
+    let target = scp.pop().context("empty ssh command")?;
+    let p = scp.iter().position(|a| a == "-p").context("no port flag")?;
+    scp[p] = "-P".into();
+    let status = Command::new(&scp[0])
+        .args(&scp[1..])
+        .args(["-q", &format!("{target}:{JOBS}/{job}.mp4")])
+        .arg(&local)
+        .status()
+        .context("running scp")?;
+    if !status.success() {
+        bail!("copying {job}.mp4 failed ({status})");
+    }
+    remote(
+        key,
+        host,
+        port,
+        &format!("touch {JOBS}/{job}.collected"),
+        b"",
+    )?;
+    Ok(local)
+}
+
+/// Finished videos the instance holds that haven't been copied here yet.
+fn uncollected(key: &std::path::Path, host: &str, port: u16) -> Result<Vec<String>> {
+    let out = remote(
+        key,
+        host,
+        port,
+        &format!(
+            "cd {JOBS} && for f in *.mp4; do j=${{f%.mp4}}; \
+             case $j in *.tmp) continue;; esac; \
+             [ -e \"$f\" ] && [ ! -e \"$j.collected\" ] && echo \"$j\"; done; true"
+        ),
+        b"",
+    )?;
+    Ok(out.lines().map(String::from).collect())
+}
+
+/// Reads prompts and turns each into a video on the instance, copying the result here. Jobs
+/// keep running on the instance if this stops; `vastx connect` collects them later.
+fn video_session(
+    v: &VideoModel,
+    id: u64,
+    key: &std::path::Path,
+    host: &str,
+    port: u16,
+) -> Result<()> {
+    use std::io::BufRead;
+    for job in uncollected(key, host, port)? {
+        let path = fetch_video(key, host, port, id, &job)?;
+        eprintln!("Collected a finished video: {}", path.display());
+    }
+    eprintln!(
+        "\n{} is ready. Describe a video (5 s, 1280x704); each takes several minutes. Ctrl-D quits.\n",
+        v.name
+    );
+    let mut line = String::new();
+    loop {
+        eprint!("> ");
+        line.clear();
+        if std::io::stdin().lock().read_line(&mut line)? == 0 {
+            eprintln!();
+            eprintln!("`vastx connect {id}` comes back to it; `vastx down {id}` stops billing.");
+            return Ok(());
+        }
+        let prompt = line.trim();
+        if prompt.is_empty() {
+            continue;
+        }
+        let job = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            .to_string();
+        // Written under a temporary name and renamed, so the worker never reads half a prompt.
+        remote(
+            key,
+            host,
+            port,
+            &format!("cat > {JOBS}/{job}.tmp && mv {JOBS}/{job}.tmp {JOBS}/{job}.prompt"),
+            prompt.as_bytes(),
+        )?;
+        match wait_for_video(key, host, port, &job)? {
+            Ok(()) => {
+                let path = fetch_video(key, host, port, id, &job)?;
+                eprintln!("\rSaved {}{}\n", path.display(), " ".repeat(30));
+            }
+            Err(err) => eprintln!("\rThat video failed:\n{err}\n"),
+        }
+    }
+}
+
+/// Shows the job's progress until it finishes. Err carries the worker's error text.
+fn wait_for_video(
+    key: &std::path::Path,
+    host: &str,
+    port: u16,
+    job: &str,
+) -> Result<std::result::Result<(), String>> {
+    let check = format!(
+        "cd {JOBS} && if [ -f {job}.mp4 ]; then echo done; \
+         elif [ -f {job}.error ]; then echo error; cat {job}.error; \
+         else cat {job}.progress 2>/dev/null || echo queued; fi"
+    );
+    let started = std::time::Instant::now();
+    loop {
+        let out = remote(key, host, port, &check, b"")?;
+        match out.lines().next().unwrap_or("") {
+            "done" => return Ok(Ok(())),
+            "error" => return Ok(Err(out.lines().skip(1).collect::<Vec<_>>().join("\n"))),
+            status => eprint!(
+                "\r  {status} ({:.0}s){}",
+                started.elapsed().as_secs_f64(),
+                " ".repeat(10)
+            ),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
 }
 
 fn cmd_ps() -> Result<()> {
@@ -1245,6 +1666,61 @@ mod tests {
     }
 
     #[test]
+    fn video_need_asks_for_a_fast_cheap_24gb_box() {
+        let n = video_need(34_200_000_000);
+        assert_eq!(n.disk_gb, 65);
+        let q = vast::offer_query(&n);
+        assert_eq!(q["gpu_ram"]["gte"], VIDEO_GPU_MIB);
+        assert_eq!(q["inet_down"]["gte"], 2000);
+        assert_eq!(q["inet_down_cost"]["lte"], 0.005);
+        assert_eq!(q["cpu_ram"]["gte"], 32_000);
+        assert_eq!(q["cuda_max_good"]["gte"], 13.0);
+    }
+
+    #[test]
+    fn video_setup_script_is_valid_and_pinned() {
+        use std::io::Write;
+        let s = video_setup_script(&VIDEO_MODELS[0]);
+        assert!(s.contains("--revision b8fff7315c768468a5333511427288870b2e9635"));
+        assert!(s.contains("torch==2.14.0 diffusers==0.43.0"));
+        assert!(s.contains("astral.sh/uv/0.13.9/install.sh"));
+        assert!(s.contains("2>&1 9>&- &"));
+        let mut child = Command::new("bash")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn video_worker_is_valid_python() {
+        use std::io::Write;
+        let Ok(mut child) = Command::new("python3")
+            .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return; // no python3 here
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(VIDEO_WORKER.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn picks_find_both_kinds() {
+        assert!(matches!(Pick::find("qwen3-8b"), Some(Pick::Text(_))));
+        assert!(matches!(Pick::find("wan2.2-ti2v-5b"), Some(Pick::Video(_))));
+        assert!(Pick::find("nope").is_none());
+    }
+
+    #[test]
     fn free_port_skips_busy_ones() {
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let p = busy.local_addr().unwrap().port();
@@ -1280,12 +1756,18 @@ mod tests {
         let q = vast::offer_query(&Need {
             gpu_ram_mib: 10_000,
             disk_gb: 46,
+            cpu_ram_mib: 0,
+            inet_down_mbps: 500,
+            max_download_cost: None,
+            cuda: 12.8,
         });
         assert_eq!(q["gpu_ram"]["gte"], 10_000);
         assert_eq!(q["disk_space"]["gte"], 46);
         assert_eq!(q["allocated_storage"], 46);
         assert_eq!(q["num_gpus"]["eq"], 1);
         assert_eq!(q["compute_cap"]["gte"], 800);
+        assert_eq!(q["inet_down"]["gte"], 500);
+        assert_eq!(q["cpu_arch"]["eq"], "amd64");
         assert_eq!(q["geolocation"]["notin"][0], "CN");
     }
 
