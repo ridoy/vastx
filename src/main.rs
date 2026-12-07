@@ -1061,58 +1061,35 @@ const REMOTE_PORT: u16 = 8080;
 /// A lock makes the second run wait for the first, and every step is skipped when already done,
 /// so the SSH run either finds the work finished or completes what the boot run didn't.
 fn setup_script(m: &Model, context: u64) -> String {
-    let rel = format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE}");
-    let build = "bin-ubuntu-cuda-12.8-x64.tar.gz";
     let gguf = format!("/workspace/models/{}", m.gguf_file);
-    format!(
-        r#"set -euo pipefail
-exec 9>/tmp/vastx-setup.lock
-if ! flock -n 9; then
-  echo "Setup started when the instance booted; waiting for it to finish"
-  until flock -n 9; do
-    [ -f {gguf}.part ] && printf '\r  downloaded %s MB ' $(( $(stat -c %s {gguf}.part) / 1000000 ))
-    sleep 2
-  done
-  echo
-fi
-export DEBIAN_FRONTEND=noninteractive
-if ! command -v curl >/dev/null || ! dpkg -s libgomp1 >/dev/null 2>&1; then
-  echo "Installing system packages"
-  apt-get update -qq && apt-get install -y -qq curl ca-certificates libgomp1 >/dev/null
-fi
-if [ ! -x /opt/llama/llama-server ]; then
-  echo "Installing llama.cpp {LLAMA_RELEASE}"
-  mkdir -p /opt/llama
-  curl -fsSL --retry 3 {rel}/llama-{LLAMA_RELEASE}-{build} | tar xz -C /opt/llama --strip-components=1
-  curl -fsSL --retry 3 {rel}/cudart-llama-{LLAMA_RELEASE}-{build} | tar xz -C /opt/llama --strip-components=1
-fi
-if [ ! -f {gguf} ]; then
-  echo "Downloading {file} from Hugging Face"
-  mkdir -p /workspace/models
-  curl -fL --retry 3 -C - -# -o {gguf}.part {url}
-  mv {gguf}.part {gguf}
-fi
-if ! curl -sf http://127.0.0.1:{port}/health >/dev/null; then
-  echo "Starting llama-server"
-  pkill -f /opt/llama/llama-server || true
-  cd /opt/llama
-  LD_LIBRARY_PATH=/opt/llama nohup ./llama-server -m {gguf} --alias {name} -ngl 999 \
-    -c {context} --host 127.0.0.1 --port {port} >/workspace/llama-server.log 2>&1 9>&- &
-  for _ in $(seq 1 600); do
-    curl -sf http://127.0.0.1:{port}/health >/dev/null && exit 0
-    kill -0 $! 2>/dev/null || break
-    sleep 0.5
-  done
-  echo "llama-server didn't start; last lines of /workspace/llama-server.log:" >&2
-  tail -20 /workspace/llama-server.log >&2
-  exit 1
-fi
-"#,
-        file = m.gguf_file,
-        url = m.gguf_url(),
-        name = m.name,
-        port = REMOTE_PORT,
+    fill(
+        include_str!("setup_llama.sh"),
+        &[
+            ("GGUF", &gguf),
+            ("LLAMA_RELEASE", LLAMA_RELEASE),
+            (
+                "RELEASE_URL",
+                &format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE}"),
+            ),
+            ("BUILD", "bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            ("FILE", m.gguf_file),
+            ("URL", &m.gguf_url()),
+            ("NAME", m.name),
+            ("CONTEXT", &context.to_string()),
+            ("PORT", &REMOTE_PORT.to_string()),
+        ],
     )
+}
+
+/// Fills a script template's `{{KEY}}` placeholders. Panics on one left unfilled, which the
+/// tests catch by rendering every model's script.
+fn fill(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut s = template.to_string();
+    for (key, value) in vars {
+        s = s.replace(&format!("{{{{{key}}}}}"), value);
+    }
+    assert!(!s.contains("{{"), "unfilled placeholder in a setup script");
+    s
 }
 
 /// Runs a setup script on the instance, showing its progress in this terminal.
@@ -1294,126 +1271,22 @@ const JOBS: &str = "/workspace/jobs";
 
 /// Runs on the instance: loads the pipeline once, then turns each `<job>.prompt` in JOBS into
 /// `<job>.mp4`, writing `<job>.progress` as it goes and `<job>.error` if a job fails.
-const VIDEO_WORKER: &str = r#"import glob, os, sys, time, traceback
-
-# Must be set before torch loads. Cuts fragmentation, which otherwise leaves the decode short.
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-import torch
-from diffusers import AutoencoderKLWan, WanPipeline
-from diffusers.utils import export_to_video
-
-model, jobs = sys.argv[1], sys.argv[2]
-with open(f"{jobs}/worker.pid", "w") as f:
-    f.write(str(os.getpid()))
-vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch.float32)
-pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
-# Only the part of the pipeline in use sits on the GPU, so the 5B model and its 11 GB text
-# encoder fit a 24 GB card.
-pipe.enable_model_cpu_offload()
-# Decoding 121 frames at 1280x704 in one go needs more memory than a 24 GB card has left after
-# sampling; in tiles it fits.
-pipe.vae.enable_tiling()
-open(f"{jobs}/READY", "w").close()
-
-STEPS = 50
-while True:
-    for prompt_file in sorted(glob.glob(f"{jobs}/*.prompt")):
-        job = prompt_file[: -len(".prompt")]
-
-        def progress(_pipe, step, _t, kwargs):
-            with open(f"{job}.progress", "w") as f:
-                f.write(f"step {step + 1}/{STEPS}")
-            return kwargs
-
-        try:
-            with open(prompt_file) as f:
-                prompt = f.read().strip()
-            with open(f"{job}.progress", "w") as f:
-                f.write("encoding the prompt")
-            frames = pipe(
-                prompt=prompt,
-                height=704,
-                width=1280,
-                num_frames=121,
-                num_inference_steps=STEPS,
-                guidance_scale=5.0,
-                callback_on_step_end=progress,
-            ).frames[0]
-            with open(f"{job}.progress", "w") as f:
-                f.write("writing the video")
-            export_to_video(frames, f"{job}.tmp.mp4", fps=24)
-            os.rename(f"{job}.tmp.mp4", f"{job}.mp4")
-        except Exception:
-            with open(f"{job}.error", "w") as f:
-                f.write(traceback.format_exc()[-2000:])
-        os.remove(prompt_file)
-    time.sleep(1)
-"#;
+const VIDEO_WORKER: &str = include_str!("video_worker.py");
 
 /// Like `setup_script`, for a video model: installs uv, PyTorch and Diffusers, downloads the
 /// weights and starts the worker. Same lock, so the boot run and vastx's SSH run don't collide.
 fn video_setup_script(v: &VideoModel) -> String {
-    let dir = format!("/workspace/models/{}", v.name);
-    format!(
-        r#"set -euo pipefail
-exec 9>/tmp/vastx-setup.lock
-if ! flock -n 9; then
-  echo "Setup started when the instance booted; waiting for it to finish"
-  until flock -n 9; do
-    [ -d {dir} ] && printf '\r  downloaded %s ' "$(du -sh {dir} 2>/dev/null | cut -f1)"
-    sleep 2
-  done
-  echo
-fi
-export DEBIAN_FRONTEND=noninteractive PATH=/root/.local/bin:$PATH
-if ! command -v curl >/dev/null; then
-  echo "Installing system packages"
-  apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
-fi
-if ! command -v uv >/dev/null; then
-  echo "Installing uv {UV_VERSION}"
-  curl -LsSf https://astral.sh/uv/{UV_VERSION}/install.sh | sh >/dev/null
-fi
-# Installed in place and marked done afterwards: a venv can't be moved, because its scripts
-# keep the absolute path of its python.
-if [ ! -f /opt/wan/.complete ]; then
-  echo "Installing PyTorch and Diffusers"
-  uv venv -q --allow-existing /opt/wan --python 3.12
-  uv pip install -q --python /opt/wan/bin/python {VIDEO_PACKAGES}
-  touch /opt/wan/.complete
-fi
-if [ ! -f {dir}/.complete ]; then
-  echo "Downloading {repo}"
-  /opt/wan/bin/python -c "from huggingface_hub import snapshot_download; \
-snapshot_download(repo_id='{repo}', revision='{revision}', local_dir='{dir}')"
-  touch {dir}/.complete
-fi
-mkdir -p {JOBS}
-cat > /opt/wan/worker.py.new <<'VASTX_WORKER'
-{VIDEO_WORKER}VASTX_WORKER
-# A newer vastx may bring a changed worker; a running old one is stopped so the new one starts.
-if ! cmp -s /opt/wan/worker.py.new /opt/wan/worker.py; then
-  mv /opt/wan/worker.py.new /opt/wan/worker.py
-  kill "$(cat {JOBS}/worker.pid 2>/dev/null)" 2>/dev/null || true
-  rm -f {JOBS}/READY
-fi
-if [ ! -f {JOBS}/READY ] || ! kill -0 "$(cat {JOBS}/worker.pid 2>/dev/null)" 2>/dev/null; then
-  echo "Loading the model"
-  rm -f {JOBS}/READY
-  nohup /opt/wan/bin/python /opt/wan/worker.py {dir} {JOBS} >/workspace/worker.log 2>&1 9>&- &
-  for _ in $(seq 1 1200); do
-    [ -f {JOBS}/READY ] && exit 0
-    kill -0 $! 2>/dev/null || break
-    sleep 0.5
-  done
-  echo "The video worker didn't start; last lines of /workspace/worker.log:" >&2
-  tail -20 /workspace/worker.log >&2
-  exit 1
-fi
-"#,
-        repo = v.repo,
-        revision = v.revision,
+    fill(
+        include_str!("setup_video.sh"),
+        &[
+            ("DIR", &format!("/workspace/models/{}", v.name)),
+            ("UV_VERSION", UV_VERSION),
+            ("PACKAGES", VIDEO_PACKAGES),
+            ("REPO", v.repo),
+            ("REVISION", v.revision),
+            ("JOBS", JOBS),
+            ("WORKER", VIDEO_WORKER),
+        ],
     )
 }
 
