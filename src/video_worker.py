@@ -35,7 +35,7 @@ def load_input(path):
     w, h = next(reader)["size"]
     reader.close()
     width, height = (480, 832) if h > w else (832, 480)
-    scaled = f"{path}.24fps.mp4"
+    scaled = f"{path}.24fps.tmp.mp4"
     subprocess.run(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", path, "-an",
          "-vf", f"fps=24,scale={width}:{height}:force_original_aspect_ratio=increase,"

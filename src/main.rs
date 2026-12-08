@@ -1376,12 +1376,13 @@ fn fetch_video(ssh: &Ssh, id: u64, job: &str) -> Result<PathBuf> {
     Ok(local)
 }
 
-/// Finished videos the instance holds that haven't been copied here yet.
+/// Finished videos the instance holds that haven't been copied here yet. Job ids are digits, so
+/// the worker's other mp4s (half-written ones, converted inputs) don't count.
 fn uncollected(ssh: &Ssh) -> Result<Vec<String>> {
     let out = ssh.run(
         &format!(
             "cd {JOBS} && for f in *.mp4; do j=${{f%.mp4}}; \
-             case $j in *.tmp) continue;; esac; \
+             case $j in *[!0-9]*) continue;; esac; \
              [ -e \"$f\" ] && [ ! -e \"$j.collected\" ] && echo \"$j\"; done; true"
         ),
         b"",
