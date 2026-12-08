@@ -132,21 +132,43 @@ struct VideoModel {
     repo: &'static str,
     revision: &'static str,
     license: &'static str,
+    /// Edits a video you upload, following an instruction, instead of making one from text.
+    edits: bool,
 }
 
-const VIDEO_MODELS: [VideoModel; 1] = [VideoModel {
-    // Text (or image) to 720p video; the cheapest Wan model that's worth using. With CPU
-    // offload it fits a 24 GB card.
-    name: "wan2.2-ti2v-5b",
-    repo: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
-    revision: "b8fff7315c768468a5333511427288870b2e9635",
-    license: "apache-2.0",
-}];
+const VIDEO_MODELS: [VideoModel; 2] = [
+    VideoModel {
+        // Text (or image) to 720p video; the cheapest Wan model that's worth using. With CPU
+        // offload it fits a 24 GB card.
+        name: "wan2.2-ti2v-5b",
+        repo: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        revision: "b8fff7315c768468a5333511427288870b2e9635",
+        license: "apache-2.0",
+        edits: false,
+    },
+    VideoModel {
+        // Instruction-guided editing ("replace the hats with Santa hats") at 480p, up to 81
+        // frames; built on Wan2.2-TI2V-5B, so it needs the same machine.
+        name: "lucy-edit",
+        repo: "decart-ai/Lucy-Edit-1.1-Dev",
+        revision: "f12c3ab18266dcc1eb97f26b9102af42dfd327c5",
+        license: "non-commercial",
+        edits: true,
+    },
+];
 
 /// GPU memory a 24 GB card reports (an RTX 4090 shows 24564 MiB, an L4 23034).
 const VIDEO_GPU_MIB: u64 = 23_000;
 
 impl VideoModel {
+    fn kind(&self) -> &'static str {
+        if self.edits {
+            "video editing"
+        } else {
+            "text to video"
+        }
+    }
+
     /// Bytes in the repo at the pinned revision, which is what the instance downloads.
     fn size(&self, hf: &Http) -> Result<u64> {
         let tree = hf.get(&format!(
@@ -299,12 +321,13 @@ fn cmd_models() -> Result<()> {
     }
     for v in &VIDEO_MODELS {
         println!(
-            "{:<16} {:>6.1}GB {:>7.1}GB  {:<11} {} (text to video)",
+            "{:<16} {:>6.1}GB {:>7.1}GB  {:<14} {} ({})",
             v.name,
             v.size(&hf)? as f64 / GIB,
             VIDEO_GPU_MIB as f64 / 1024.0,
             v.license,
-            v.repo
+            v.repo,
+            v.kind()
         );
     }
     Ok(())
@@ -803,7 +826,7 @@ fn pick_model(name: Option<&str>) -> Result<Pick> {
         .iter()
         .map(|p| match p {
             Pick::Text(m) => format!("{:<16} {}", m.name, m.base_repo),
-            Pick::Video(v) => format!("{:<16} {} (text to video)", v.name, v.repo),
+            Pick::Video(v) => format!("{:<16} {} ({})", v.name, v.repo, v.kind()),
         })
         .collect();
     let i = dialoguer::Select::new()
@@ -1125,6 +1148,21 @@ impl Ssh {
         unreachable!()
     }
 
+    /// Copies `local` to a path on the instance.
+    fn copy_to(&self, local: &std::path::Path, remote: &str) -> Result<()> {
+        let status = Command::new("scp")
+            .args(self.options())
+            .args(["-q", "-P", &self.port.to_string()])
+            .arg(local)
+            .arg(format!("root@{}:{remote}", self.host))
+            .status()
+            .context("running scp")?;
+        if !status.success() {
+            bail!("copying {} failed ({status})", local.display());
+        }
+        Ok(())
+    }
+
     /// Copies a file from the instance to `local`.
     fn copy_from(&self, remote: &str, local: &std::path::Path) -> Result<()> {
         let status = Command::new("scp")
@@ -1360,18 +1398,44 @@ fn video_session(v: &VideoModel, id: u64, ssh: &Ssh, portrait: bool) -> Result<(
         eprintln!("Collected a finished video: {}", path.display());
     }
     let size = if portrait { "704x1280" } else { "1280x704" };
-    eprintln!(
-        "\n{} is ready. Describe a video (5 s, {size}); each takes a few minutes. Ctrl-D quits.\n",
-        v.name
-    );
+    if v.edits {
+        eprintln!(
+            "\n{} is ready. Give it a video (up to 3.4 s is used, at 480p) and say how to change \
+             it; each takes a few minutes. Ctrl-D quits.\n",
+            v.name
+        );
+    } else {
+        eprintln!(
+            "\n{} is ready. Describe a video (5 s, {size}); each takes a few minutes. Ctrl-D \
+             quits.\n",
+            v.name
+        );
+    }
     let mut line = String::new();
-    loop {
-        eprint!("> ");
+    let ask = |label: &str, line: &mut String| -> Result<bool> {
+        eprint!("{label}");
         line.clear();
-        if std::io::stdin().lock().read_line(&mut line)? == 0 {
-            eprintln!();
-            eprintln!("`vastx connect {id}` comes back to it; `vastx down {id}` stops billing.");
-            return Ok(());
+        Ok(std::io::stdin().lock().read_line(line)? > 0)
+    };
+    loop {
+        let input = if v.edits {
+            if !ask("video> ", &mut line)? {
+                break;
+            }
+            let path = local_path(&line);
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            if !path.is_file() {
+                eprintln!("No file at {}\n", path.display());
+                continue;
+            }
+            Some(path)
+        } else {
+            None
+        };
+        if !ask(if v.edits { "change> " } else { "> " }, &mut line)? {
+            break;
         }
         let prompt = line.trim();
         if prompt.is_empty() {
@@ -1381,6 +1445,10 @@ fn video_session(v: &VideoModel, id: u64, ssh: &Ssh, portrait: bool) -> Result<(
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs()
             .to_string();
+        if let Some(path) = &input {
+            eprintln!("  uploading {}", path.display());
+            ssh.copy_to(path, &format!("{JOBS}/{job}.input"))?;
+        }
         // Written under a temporary name and renamed, so the worker never reads half a prompt.
         ssh.run(
             &format!(
@@ -1396,6 +1464,34 @@ fn video_session(v: &VideoModel, id: u64, ssh: &Ssh, portrait: bool) -> Result<(
             }
             Err(err) => eprintln!("\rThat video failed:\n{err}\n"),
         }
+    }
+    eprintln!();
+    eprintln!("`vastx connect {id}` comes back to it; `vastx down {id}` stops billing.");
+    Ok(())
+}
+
+/// A path typed or dragged into the terminal: drops surrounding quotes and shell escapes
+/// (macOS escapes spaces as `\ ` when a file is dropped in) and expands a leading `~`.
+fn local_path(typed: &str) -> PathBuf {
+    let t = typed.trim();
+    let t = t
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .or_else(|| t.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')))
+        .unwrap_or(t);
+    let mut out = String::new();
+    let mut chars = t.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    match out.strip_prefix("~/") {
+        Some(rest) => home()
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|_| out.clone().into()),
+        None => out.into(),
     }
 }
 
@@ -1640,9 +1736,22 @@ mod tests {
     }
 
     #[test]
+    fn local_path_handles_dropped_and_quoted_paths() {
+        let home = home().unwrap();
+        assert_eq!(
+            local_path("/a/cats\\ sink\\ 720p.mp4 \n"),
+            PathBuf::from("/a/cats sink 720p.mp4")
+        );
+        assert_eq!(local_path("\"/a/b c.mp4\""), PathBuf::from("/a/b c.mp4"));
+        assert_eq!(local_path("'/a/b c.mp4'"), PathBuf::from("/a/b c.mp4"));
+        assert_eq!(local_path("~/x.mp4"), home.join("x.mp4"));
+    }
+
+    #[test]
     fn picks_find_both_kinds() {
         assert!(matches!(Pick::find("qwen3-8b"), Some(Pick::Text(_))));
         assert!(matches!(Pick::find("wan2.2-ti2v-5b"), Some(Pick::Video(_))));
+        assert!(matches!(Pick::find("lucy-edit"), Some(Pick::Video(v)) if v.edits));
         assert!(Pick::find("nope").is_none());
     }
 
