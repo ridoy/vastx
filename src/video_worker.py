@@ -12,9 +12,12 @@ with open(f"{jobs}/worker.pid", "w") as f:
     f.write(str(os.getpid()))
 vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch.float32)
 pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
-# Only the part of the pipeline in use sits on the GPU, so the 5B model and its 11 GB text
-# encoder fit a 24 GB card.
-pipe.enable_model_cpu_offload()
+if torch.cuda.get_device_properties(0).total_memory >= 40 * 2**30:
+    pipe.to("cuda")
+else:
+    # Only the part of the pipeline in use sits on the GPU, so the 5B model and its 11 GB
+    # text encoder fit a 24 GB card. Moving parts back and forth makes each step much slower.
+    pipe.enable_model_cpu_offload()
 # Decoding 121 frames at 1280x704 in one go needs more memory than a 24 GB card has left after
 # sampling; in tiles it fits.
 pipe.vae.enable_tiling()
@@ -33,12 +36,16 @@ while True:
         try:
             with open(prompt_file) as f:
                 prompt = f.read().strip()
+            width, height = 1280, 704
+            if os.path.exists(f"{job}.size"):
+                with open(f"{job}.size") as f:
+                    width, height = (int(n) for n in f.read().strip().split("x"))
             with open(f"{job}.progress", "w") as f:
                 f.write("encoding the prompt")
             frames = pipe(
                 prompt=prompt,
-                height=704,
-                width=1280,
+                height=height,
+                width=width,
                 num_frames=121,
                 num_inference_steps=STEPS,
                 guidance_scale=5.0,

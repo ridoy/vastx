@@ -28,11 +28,20 @@ enum Cmd {
     Gpus {
         /// One of the names from `vastx models`; prompts if left out
         model: Option<String>,
+        /// Only GPUs whose name contains this, like "RTX PRO 6000" or "H100"
+        #[arg(long)]
+        gpu: Option<String>,
     },
     /// Rent a GPU, start a model on it and chat with it (the API stays open while you chat)
     Up {
         /// One of the names from `vastx models`; prompts if left out
         model: Option<String>,
+        /// Only GPUs whose name contains this, like "RTX PRO 6000" or "H100"
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Video models: make 704x1280 (vertical) videos instead of 1280x704
+        #[arg(long)]
+        portrait: bool,
     },
     /// List the GPU instances vastx is running for you
     Ps,
@@ -40,6 +49,9 @@ enum Cmd {
     Connect {
         /// Instance id from `vastx ps`
         id: u64,
+        /// Video models: make 704x1280 (vertical) videos instead of 1280x704
+        #[arg(long)]
+        portrait: bool,
     },
     /// Destroy an instance so it stops billing
     Down {
@@ -663,7 +675,8 @@ mod vast {
             "cuda_max_good": {"gte": need.cuda},
             "order": [["dph_total", "asc"]],
             "type": "on-demand",
-            "limit": 50,
+            // Enough that filtering by GPU name (`--gpu`) still finds the pricier cards.
+            "limit": 500,
             // Prices include storage, so ask for what will actually be allocated.
             "allocated_storage": need.disk_gb,
         })
@@ -842,15 +855,20 @@ fn video_need(weight_bytes: u64) -> Need {
     }
 }
 
-fn pick_offer(vast: &Vast, name: &str, need: &Need) -> Result<Offer> {
+fn pick_offer(vast: &Vast, name: &str, need: &Need, gpu: Option<&str>) -> Result<Offer> {
     eprintln!(
         "{name} needs {:.1} GB of GPU memory and {} GB of disk.",
         need.gpu_ram_mib as f64 / 1024.0,
         need.disk_gb
     );
-    let offers = vast.offers(need)?;
+    let offers: Vec<Offer> = vast
+        .offers(need)?
+        .into_iter()
+        .filter(|o| gpu.is_none_or(|g| o.gpu_name.to_lowercase().contains(&g.to_lowercase())))
+        .collect();
     if offers.is_empty() {
-        bail!("no vast.ai offers fit {name} right now; try again in a few minutes");
+        let which = gpu.map(|g| format!(" with a {g}")).unwrap_or_default();
+        bail!("no vast.ai offers{which} fit {name} right now; try again in a few minutes");
     }
     let shown = &offers[..offers.len().min(5)];
     let i = dialoguer::Select::new()
@@ -868,11 +886,11 @@ fn require_login() -> Result<Config> {
     }
 }
 
-fn cmd_gpus(model: Option<&str>) -> Result<()> {
+fn cmd_gpus(model: Option<&str>, gpu: Option<&str>) -> Result<()> {
     let config = require_login()?;
     let pick = pick_model(model)?;
     let (need, _) = plan(pick)?;
-    let offer = pick_offer(&Vast::new(config.vast_api_key), pick.name(), &need)?;
+    let offer = pick_offer(&Vast::new(config.vast_api_key), pick.name(), &need, gpu)?;
     eprintln!(
         "Picked {} in {} at ${:.3}/hr (offer {}). Rent it with `vastx up {}`.",
         offer.gpu_name,
@@ -886,12 +904,12 @@ fn cmd_gpus(model: Option<&str>) -> Result<()> {
 
 // --- renting ---
 
-fn cmd_up(model: Option<&str>) -> Result<()> {
+fn cmd_up(model: Option<&str>, gpu: Option<&str>, portrait: bool) -> Result<()> {
     let config = require_login()?;
     let vast = Vast::new(config.vast_api_key.clone());
     let pick = pick_model(model)?;
     let (need, onstart) = plan(pick)?;
-    let offer = pick_offer(&vast, pick.name(), &need)?;
+    let offer = pick_offer(&vast, pick.name(), &need, gpu)?;
     let key = ensure_ssh_key(&vast)?;
     // Setup starts when the container boots, so the downloads overlap the wait for SSH.
     let id = vast.rent(&offer, pick.name(), need.disk_gb, &onstart)?;
@@ -910,7 +928,7 @@ fn cmd_up(model: Option<&str>) -> Result<()> {
                 pick.name(),
                 started.elapsed().as_secs_f64()
             );
-            session(pick, id, &ssh)
+            session(pick, id, &ssh, portrait)
         }
         Err(e) => {
             eprintln!("Instance {id} didn't come up: {e:#}");
@@ -1168,10 +1186,10 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
 }
 
 /// The interactive part once a model is up: chat for text models, prompts to videos for video.
-fn session(pick: Pick, id: u64, ssh: &Ssh) -> Result<()> {
+fn session(pick: Pick, id: u64, ssh: &Ssh, portrait: bool) -> Result<()> {
     match pick {
         Pick::Text(m) => tunnel(m, id, ssh),
-        Pick::Video(v) => video_session(v, id, ssh),
+        Pick::Video(v) => video_session(v, id, ssh, portrait),
     }
 }
 
@@ -1258,7 +1276,7 @@ fn free_port(preferred: u16) -> Result<u16> {
         .context("no free local port for the tunnel")
 }
 
-fn cmd_connect(id: u64) -> Result<()> {
+fn cmd_connect(id: u64, portrait: bool) -> Result<()> {
     let config = require_login()?;
     let vast = Vast::new(config.vast_api_key);
     let inst = vast
@@ -1279,7 +1297,7 @@ fn cmd_connect(id: u64) -> Result<()> {
     })?;
     let (_, script) = plan(pick)?;
     ssh.run_script(&script, pick.name())?;
-    session(pick, id, &ssh)
+    session(pick, id, &ssh, portrait)
 }
 
 // --- video ---
@@ -1335,14 +1353,15 @@ fn uncollected(ssh: &Ssh) -> Result<Vec<String>> {
 
 /// Reads prompts and turns each into a video on the instance, copying the result here. Jobs
 /// keep running on the instance if this stops; `vastx connect` collects them later.
-fn video_session(v: &VideoModel, id: u64, ssh: &Ssh) -> Result<()> {
+fn video_session(v: &VideoModel, id: u64, ssh: &Ssh, portrait: bool) -> Result<()> {
     use std::io::BufRead;
     for job in uncollected(ssh)? {
         let path = fetch_video(ssh, id, &job)?;
         eprintln!("Collected a finished video: {}", path.display());
     }
+    let size = if portrait { "704x1280" } else { "1280x704" };
     eprintln!(
-        "\n{} is ready. Describe a video (5 s, 1280x704); each takes several minutes. Ctrl-D quits.\n",
+        "\n{} is ready. Describe a video (5 s, {size}); each takes a few minutes. Ctrl-D quits.\n",
         v.name
     );
     let mut line = String::new();
@@ -1364,7 +1383,10 @@ fn video_session(v: &VideoModel, id: u64, ssh: &Ssh) -> Result<()> {
             .to_string();
         // Written under a temporary name and renamed, so the worker never reads half a prompt.
         ssh.run(
-            &format!("cat > {JOBS}/{job}.tmp && mv {JOBS}/{job}.tmp {JOBS}/{job}.prompt"),
+            &format!(
+                "echo {size} > {JOBS}/{job}.size && cat > {JOBS}/{job}.tmp && \
+                 mv {JOBS}/{job}.tmp {JOBS}/{job}.prompt"
+            ),
             prompt.as_bytes(),
         )?;
         match wait_for_video(ssh, &job)? {
@@ -1444,12 +1466,16 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Some(Cmd::Login) => drop(cmd_login()?),
         Some(Cmd::Models) => cmd_models()?,
-        Some(Cmd::Gpus { model }) => cmd_gpus(model.as_deref())?,
-        Some(Cmd::Up { model }) => cmd_up(model.as_deref())?,
+        Some(Cmd::Gpus { model, gpu }) => cmd_gpus(model.as_deref(), gpu.as_deref())?,
+        Some(Cmd::Up {
+            model,
+            gpu,
+            portrait,
+        }) => cmd_up(model.as_deref(), gpu.as_deref(), portrait)?,
         Some(Cmd::Ps) => cmd_ps()?,
-        Some(Cmd::Connect { id }) => cmd_connect(id)?,
+        Some(Cmd::Connect { id, portrait }) => cmd_connect(id, portrait)?,
         Some(Cmd::Down { id }) => cmd_down(id)?,
-        None => cmd_up(None)?,
+        None => cmd_up(None, None, false)?,
     }
     Ok(())
 }
