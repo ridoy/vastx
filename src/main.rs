@@ -33,6 +33,8 @@ enum Cmd {
         /// One of the names from `vastx models`; prompts if left out
         model: Option<String>,
     },
+    /// Show the credit left on your vast.ai account
+    Balance,
     /// List the GPU instances vastx is running for you
     Ps,
     /// Reopen the tunnel to a running instance, restarting the model server if needed
@@ -472,6 +474,14 @@ mod vast {
             self.http.put(&format!("{API}{path}"), body)
         }
 
+        /// Prepaid dollars left on the account. The response also has a `balance` field, but it
+        /// stays 0 on prepaid accounts.
+        pub fn credit(&self) -> Result<f64> {
+            self.get("/users/current/")?["credit"]
+                .as_f64()
+                .context("vast.ai returned no credit for this account")
+        }
+
         /// Rents `offer`, running `onstart` when its container boots, and returns the new
         /// instance's id.
         pub fn rent(&self, offer: &Offer, model: &str, disk_gb: u64, onstart: &str) -> Result<u64> {
@@ -759,6 +769,11 @@ fn cmd_up(model: Option<&str>) -> Result<()> {
     let config = require_login()?;
     let vast = Vast::new(config.vast_api_key.clone());
     let model = pick_model(model)?;
+    // Informational, so a failed lookup doesn't stop the rental.
+    match vast.credit() {
+        Ok(credit) => eprintln!("vast.ai balance: ${credit:.2}"),
+        Err(e) => eprintln!("Couldn't get your vast.ai balance: {e:#}"),
+    }
     let (offer, need, info) = pick_offer(&vast, model)?;
     let key = ensure_ssh_key(&vast)?;
     // Setup starts when the container boots, so the downloads overlap the wait for SSH.
@@ -1114,6 +1129,12 @@ fn cmd_connect(id: u64) -> Result<()> {
     tunnel(model, id, &key, &host, port)
 }
 
+fn cmd_balance() -> Result<()> {
+    let config = require_login()?;
+    println!("${:.2}", Vast::new(config.vast_api_key).credit()?);
+    Ok(())
+}
+
 fn cmd_ps() -> Result<()> {
     let config = require_login()?;
     let instances = Vast::new(config.vast_api_key).instances()?;
@@ -1160,6 +1181,7 @@ fn main() -> Result<()> {
         Some(Cmd::Models) => cmd_models()?,
         Some(Cmd::Gpus { model }) => cmd_gpus(model.as_deref())?,
         Some(Cmd::Up { model }) => cmd_up(model.as_deref())?,
+        Some(Cmd::Balance) => cmd_balance()?,
         Some(Cmd::Ps) => cmd_ps()?,
         Some(Cmd::Connect { id }) => cmd_connect(id)?,
         Some(Cmd::Down { id }) => cmd_down(id)?,
