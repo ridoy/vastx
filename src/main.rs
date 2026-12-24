@@ -1041,7 +1041,7 @@ fn tunnel(m: &Model, id: u64, key: &std::path::Path, host: &str, port: u16) -> R
 }
 
 fn chat(m: &Model, url: &str) -> Result<()> {
-    use std::io::{BufRead, Write};
+    use std::io::BufRead;
     // ssh takes a moment to open the forward.
     for _ in 0..40 {
         if ureq::get(&format!("{url}/models")).call().is_ok() {
@@ -1076,15 +1076,14 @@ fn chat(m: &Model, url: &str) -> Result<()> {
             }
         };
         let mut reply = String::new();
-        let mut out = std::io::stdout().lock();
+        let mut out = markdown::Renderer::new(std::io::stdout().lock(), markdown::enabled());
         for l in std::io::BufReader::new(res.body_mut().as_reader()).lines() {
             if let Some(text) = sse_content(&l?) {
-                write!(out, "{text}")?;
-                out.flush()?;
+                out.push(&text)?;
                 reply.push_str(&text);
             }
         }
-        writeln!(out, "\n")?;
+        out.finish()?;
         messages.push(json!({"role": "assistant", "content": reply}));
     }
 }
@@ -1094,6 +1093,579 @@ fn chat(m: &Model, url: &str) -> Result<()> {
 fn sse_content(line: &str) -> Option<String> {
     let v: Value = serde_json::from_str(line.strip_prefix("data: ")?).ok()?;
     Some(v["choices"][0]["delta"]["content"].as_str()?.to_string())
+}
+
+/// Renders a model's Markdown for the terminal while it streams in.
+///
+/// Printed text is never redrawn. Anything that could still turn into markup (an open `**`, the
+/// first characters of a line, a table) is held back until it's settled; the rest prints at once.
+mod markdown {
+    use dialoguer::console::{Term, measure_text_width};
+    use std::io::{IsTerminal, Result, Write};
+
+    const PLAIN: u8 = 0;
+    pub(super) const BOLD: u8 = 1;
+    const DIM: u8 = 2;
+    pub(super) const ITALIC: u8 = 4;
+    pub(super) const UNDERLINE: u8 = 8;
+    pub(super) const STRIKE: u8 = 16;
+    pub(super) const CODE: u8 = 32;
+    const SGR: [(u8, &str); 6] = [
+        (BOLD, ";1"),
+        (DIM, ";2"),
+        (ITALIC, ";3"),
+        (UNDERLINE, ";4"),
+        (STRIKE, ";9"),
+        (CODE, ";36"),
+    ];
+
+    /// Text with the style bits it prints in.
+    pub(super) type Span = (u8, String);
+
+    /// Whether stdout is a terminal that wants styling. Pipes and files get the raw Markdown.
+    pub fn enabled() -> bool {
+        let set = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        std::io::stdout().is_terminal()
+            && !set("NO_COLOR")
+            && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
+    }
+
+    /// How a line begins, once enough of it has arrived to tell.
+    enum Start {
+        Undecided,
+        /// A fence marker or table row: nothing to print for the line itself.
+        Swallowed,
+        Printing,
+    }
+
+    pub struct Renderer<W: Write> {
+        out: W,
+        styled: bool,
+        /// The line being received, and how many of its bytes are already dealt with.
+        line: String,
+        pos: usize,
+        started: bool,
+        /// Style the current line's text starts from.
+        base: u8,
+        /// The open code block's fence character and length.
+        fence: Option<(char, usize)>,
+        /// Rows of the table being received.
+        table: Vec<String>,
+    }
+
+    impl<W: Write> Renderer<W> {
+        pub fn new(out: W, styled: bool) -> Self {
+            Self {
+                out,
+                styled,
+                line: String::new(),
+                pos: 0,
+                started: false,
+                base: PLAIN,
+                fence: None,
+                table: vec![],
+            }
+        }
+
+        pub fn push(&mut self, text: &str) -> Result<()> {
+            if !self.styled {
+                self.out.write_all(text.as_bytes())?;
+                return self.out.flush();
+            }
+            for c in text.chars() {
+                if c == '\n' {
+                    self.end_line()?;
+                } else if c == '\t' || !c.is_control() {
+                    // Other control characters could drive the terminal, so they're dropped.
+                    self.line.push(c);
+                }
+            }
+            self.advance(false)?;
+            self.out.flush()
+        }
+
+        /// Prints whatever is still held back and ends the reply with a blank line.
+        pub fn finish(&mut self) -> Result<()> {
+            if !self.styled {
+                writeln!(self.out)?;
+            } else if !self.line.is_empty() {
+                self.end_line()?;
+            }
+            self.print_table()?;
+            writeln!(self.out)?;
+            self.out.flush()
+        }
+
+        fn end_line(&mut self) -> Result<()> {
+            if self.advance(true)? {
+                writeln!(self.out)?;
+            }
+            self.line.clear();
+            self.pos = 0;
+            self.started = false;
+            self.base = PLAIN;
+            Ok(())
+        }
+
+        /// Prints as much of the line as is settled. `done` means the whole line is here. Returns
+        /// whether the line shows up in the output.
+        fn advance(&mut self, done: bool) -> Result<bool> {
+            if !self.started {
+                match self.start(done)? {
+                    Start::Undecided => return Ok(false),
+                    Start::Swallowed => return Ok(false),
+                    Start::Printing => self.started = true,
+                }
+            }
+            let spans = if self.fence.is_some() {
+                let code = self.line[self.pos..].to_string();
+                self.pos = self.line.len();
+                vec![(CODE, code)]
+            } else {
+                let (spans, pos) = inline(&self.line, self.pos, self.base, done);
+                self.pos = pos;
+                spans
+            };
+            self.print(&spans)?;
+            Ok(true)
+        }
+
+        fn print(&mut self, spans: &[Span]) -> Result<()> {
+            for (style, text) in spans {
+                if text.is_empty() {
+                    continue;
+                }
+                if *style == PLAIN {
+                    write!(self.out, "{text}")?;
+                    continue;
+                }
+                let codes: String = SGR
+                    .iter()
+                    .filter(|(bit, _)| style & bit != 0)
+                    .map(|(_, code)| *code)
+                    .collect();
+                write!(self.out, "\x1b[0{codes}m{text}\x1b[0m")?;
+            }
+            Ok(())
+        }
+
+        /// Works out what kind of line this is and prints its marker (bullet, quote bar).
+        fn start(&mut self, done: bool) -> Result<Start> {
+            let line = self.line.clone();
+            let text = line.trim();
+            if let Some((c, n)) = self.fence {
+                if !text.chars().all(|x| x == c) {
+                    return Ok(Start::Printing);
+                }
+                if !done {
+                    return Ok(Start::Undecided);
+                }
+                if text.len() < n {
+                    return Ok(Start::Printing);
+                }
+                self.fence = None;
+                return Ok(Start::Swallowed);
+            }
+
+            if !done && undecided(text) {
+                return Ok(Start::Undecided);
+            }
+            if text.starts_with('|') {
+                if !done {
+                    return Ok(Start::Undecided);
+                }
+                self.table.push(text.to_string());
+                return Ok(Start::Swallowed);
+            }
+            self.print_table()?;
+            for c in ['`', '~'] {
+                let n = run(text, c);
+                if n >= 3 {
+                    if !done {
+                        return Ok(Start::Undecided);
+                    }
+                    if !text[n..].contains('`') {
+                        self.fence = Some((c, n));
+                        return Ok(Start::Swallowed);
+                    }
+                }
+            }
+
+            let mut spans = vec![];
+            let mut rest = line.as_str();
+            while let Some(quoted) = rest.trim_start().strip_prefix('>') {
+                rest = quoted.strip_prefix(' ').unwrap_or(quoted);
+                if !done && undecided(rest.trim()) {
+                    return Ok(Start::Undecided);
+                }
+                spans.push((DIM, "│ ".to_string()));
+            }
+            let body = rest.trim_start();
+            let indent = rest[..rest.len() - body.len()].to_string();
+            let level = run(body, '#');
+            if is_rule(body) {
+                spans.push((DIM, "─".repeat(columns().min(40))));
+                rest = "";
+            } else if (1..=6).contains(&level) && body[level..].starts_with([' ', '\t']) {
+                self.base = if level <= 2 { BOLD | UNDERLINE } else { BOLD };
+                rest = body[level..].trim_start();
+            } else if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|b| body.strip_prefix(b))
+            {
+                let item = item.trim_start();
+                let (marker, item) = if let Some(todo) = item.strip_prefix("[ ] ") {
+                    ("☐ ", todo)
+                } else if let Some(did) = item
+                    .strip_prefix("[x] ")
+                    .or_else(|| item.strip_prefix("[X] "))
+                {
+                    ("☑ ", did)
+                } else {
+                    ("• ", item)
+                };
+                spans.push((PLAIN, indent + marker));
+                rest = item;
+            }
+            self.pos = line.len() - rest.len();
+            self.print(&spans)?;
+            Ok(Start::Printing)
+        }
+
+        fn print_table(&mut self) -> Result<()> {
+            let rows = std::mem::take(&mut self.table);
+            for spans in layout_table(&rows, columns()) {
+                self.print(&spans)?;
+                writeln!(self.out)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn columns() -> usize {
+        Term::stdout().size().1 as usize
+    }
+
+    /// How many times `c` (an ASCII character) repeats at the start of `s`.
+    fn run(s: &str, c: char) -> usize {
+        s.chars().take_while(|x| *x == c).count()
+    }
+
+    fn is_rule(s: &str) -> bool {
+        let s: String = s.split_whitespace().collect();
+        s.len() >= 3 && ['-', '*', '_'].iter().any(|c| s.chars().all(|x| x == *c))
+    }
+
+    /// Whether the start of an unfinished line could still become several kinds of line.
+    fn undecided(s: &str) -> bool {
+        s.chars().all(|c| "-*_+ `~>".contains(c))
+            || s.trim_start_matches('#').is_empty()
+            || (s.starts_with(['-', '*', '+'])
+                && s[1..].starts_with(' ')
+                && s[1..].trim_start().starts_with('[')
+                && s[1..].trim_start().chars().count() < 5)
+    }
+
+    /// Styles `line` from byte `start`. An unfinished line (`done` false) stops at the first
+    /// thing that could still change; the returned position is where to carry on from.
+    pub(super) fn inline(line: &str, start: usize, base: u8, done: bool) -> (Vec<Span>, usize) {
+        let mut spans: Vec<Span> = vec![];
+        let mut plain = String::new();
+        let mut i = start;
+        while let Some(c) = line[i..].chars().next() {
+            let rest = &line[i..];
+            let before = line[..i].chars().next_back();
+            match markup(rest, before, base, done) {
+                Markup::Undecided => break,
+                Markup::Literal(n) => {
+                    // A run of delimiters is literal as a whole, never re-read from its middle.
+                    let n = n.max(c.len_utf8());
+                    plain.push_str(&rest[..n]);
+                    i += n;
+                }
+                Markup::Styled(styled, n) => {
+                    spans.push((base, std::mem::take(&mut plain)));
+                    spans.extend(styled);
+                    i += n;
+                }
+            }
+        }
+        spans.push((base, plain));
+        spans.retain(|(_, text)| !text.is_empty());
+        (spans, i)
+    }
+
+    enum Markup {
+        Undecided,
+        /// This many bytes are ordinary text.
+        Literal(usize),
+        /// These spans replace this many bytes.
+        Styled(Vec<Span>, usize),
+    }
+
+    fn markup(s: &str, before: Option<char>, base: u8, done: bool) -> Markup {
+        let open = |n| {
+            if done {
+                Markup::Literal(n)
+            } else {
+                Markup::Undecided
+            }
+        };
+        let c = s.chars().next().unwrap_or(' ');
+        match c {
+            '\\' => match s[1..].chars().next() {
+                None => open(1),
+                // LaTeX math, which models write a lot: left as is, so `_` and `*` survive.
+                Some(b @ ('(' | '[')) => {
+                    let close = if b == '(' { "\\)" } else { "\\]" };
+                    match s.find(close) {
+                        Some(end) => Markup::Literal(end + 2),
+                        None => open(2),
+                    }
+                }
+                Some(')' | ']') => Markup::Literal(2),
+                Some(p) if p.is_ascii_punctuation() => {
+                    Markup::Styled(vec![(base, p.to_string())], 2)
+                }
+                Some(_) => Markup::Literal(1),
+            },
+            '`' => {
+                let n = run(s, '`');
+                if n == s.len() {
+                    return open(n);
+                }
+                match find_run(s, n, '`', &|len, _, _| len == n) {
+                    Some((at, len)) if done || at + len < s.len() => {
+                        let code = &s[n..at];
+                        let trimmed = code
+                            .strip_prefix(' ')
+                            .and_then(|c| c.strip_suffix(' '))
+                            .filter(|c| !c.trim().is_empty())
+                            .unwrap_or(code);
+                        Markup::Styled(vec![(base | CODE, trimmed.to_string())], at + n)
+                    }
+                    _ => open(n),
+                }
+            }
+            '*' | '_' | '~' => {
+                let n = run(s, c);
+                let Some(after) = s[n..].chars().next() else {
+                    return open(n);
+                };
+                let word = before.is_some_and(char::is_alphanumeric);
+                let style = match (c, n) {
+                    ('~', 2) => STRIKE,
+                    ('~', _) => PLAIN,
+                    // `2*3*4` is more likely arithmetic than emphasis.
+                    (_, 1) if !word => ITALIC,
+                    ('*', 2) => BOLD,
+                    ('_', 2) if !word => BOLD,
+                    ('*', 3) => BOLD | ITALIC,
+                    ('_', 3) if !word => BOLD | ITALIC,
+                    _ => PLAIN,
+                };
+                if style == PLAIN || after.is_whitespace() {
+                    return Markup::Literal(n);
+                }
+                let closes = |len: usize, prev: char, next: Option<char>| {
+                    let long_enough = if n == 1 { len != 2 } else { len >= n };
+                    let inside_word = c == '_' && next.is_some_and(char::is_alphanumeric);
+                    long_enough && !inside_word && !prev.is_whitespace()
+                };
+                match find_run(s, n, c, &closes) {
+                    Some((at, len)) if done || at + len < s.len() => {
+                        // `**a *b***`: the outer pair closes with the end of the run.
+                        let end = at + len - n;
+                        let (spans, _) = inline(&s[..end], n, base | style, true);
+                        Markup::Styled(spans, end + n)
+                    }
+                    _ => open(n),
+                }
+            }
+            '!' if s.len() == 1 => open(1),
+            '!' if s[1..].starts_with('[') => link(s, 1, base).unwrap_or_else(|| open(1)),
+            '[' => link(s, 0, base).unwrap_or_else(|| open(1)),
+            '<' => match s.find('>') {
+                None if s[1..].starts_with([' ', '=']) => Markup::Literal(1),
+                None => open(1),
+                Some(end) => {
+                    let tag = &s[1..end];
+                    let url = tag.starts_with("http://") || tag.starts_with("https://");
+                    if url && !tag.contains(' ') {
+                        Markup::Styled(vec![(base | UNDERLINE, tag.to_string())], end + 1)
+                    } else if ["br", "br/", "br /"].contains(&tag) {
+                        Markup::Styled(vec![(base, "\n".to_string())], end + 1)
+                    } else {
+                        Markup::Literal(1)
+                    }
+                }
+            },
+            _ => Markup::Literal(c.len_utf8()),
+        }
+    }
+
+    /// `[text](url)` starting at byte `at` of `s`. None if it isn't complete.
+    fn link(s: &str, at: usize, base: u8) -> Option<Markup> {
+        let mut depth = 0;
+        let close = s[at..].char_indices().find_map(|(i, c)| {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(at + i)
+        })?;
+        match s[close + 1..].chars().next() {
+            Some('(') => {}
+            Some(_) => return Some(Markup::Literal(at + 1)),
+            None => return None,
+        }
+        let target = close + 2;
+        let mut depth = 1;
+        let end = s[target..].char_indices().find_map(|(i, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(target + i)
+        })?;
+        let text = &s[at + 1..close];
+        // Drops a title: `(url "title")`.
+        let url = s[target..end].split_whitespace().next().unwrap_or("");
+        let (mut spans, _) = inline(text, 0, base | UNDERLINE, true);
+        if !url.is_empty() && url != text {
+            spans.push((base | DIM, format!(" ({url})")));
+        }
+        Some(Markup::Styled(spans, end + 1))
+    }
+
+    /// The first run of `c` at or after byte `from` that `accept`s its length and neighbours, as
+    /// (position, length). Escaped characters are skipped, and so is inline code.
+    fn find_run(
+        s: &str,
+        from: usize,
+        c: char,
+        accept: &dyn Fn(usize, char, Option<char>) -> bool,
+    ) -> Option<(usize, usize)> {
+        let mut i = from;
+        while let Some(x) = s[i..].chars().next() {
+            if x == c {
+                let n = run(&s[i..], c);
+                let prev = s[..i].chars().next_back().unwrap_or(' ');
+                if accept(n, prev, s[i + n..].chars().next()) {
+                    return Some((i, n));
+                }
+                i += n;
+            } else if x == '\\' && c != '`' {
+                i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
+            } else if x == '`' {
+                let n = run(&s[i..], '`');
+                i = match find_run(s, i + n, '`', &|len, _, _| len == n) {
+                    Some((at, _)) => at + n,
+                    None => i + n,
+                };
+            } else {
+                i += x.len_utf8();
+            }
+        }
+        None
+    }
+
+    fn cells(row: &str) -> Vec<String> {
+        let row = row.trim();
+        let row = row.strip_prefix('|').unwrap_or(row);
+        let mut cells = vec![String::new()];
+        let mut chars = row.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.peek() == Some(&'|') {
+                chars.next();
+                cells.last_mut().unwrap().push('|');
+            } else if c == '|' {
+                cells.push(String::new());
+            } else {
+                cells.last_mut().unwrap().push(c);
+            }
+        }
+        if cells.len() > 1 && cells.last().unwrap().trim().is_empty() {
+            cells.pop();
+        }
+        cells.iter().map(|c| c.trim().to_string()).collect()
+    }
+
+    /// Lines up a table's columns. One too wide for the terminal turns into a `header: value`
+    /// list, and rows that aren't a table after all come back as they were.
+    pub(super) fn layout_table(rows: &[String], width: usize) -> Vec<Vec<Span>> {
+        let is_separator = |row: &String| {
+            cells(row)
+                .iter()
+                .all(|c| c.contains('-') && c.chars().all(|x| x == '-' || x == ':'))
+        };
+        if rows.len() < 2 || !is_separator(&rows[1]) {
+            return rows.iter().map(|r| inline(r, 0, PLAIN, true).0).collect();
+        }
+        let style = |row: &String, base| -> Vec<Vec<Span>> {
+            let mut row: Vec<Vec<Span>> = cells(row)
+                .iter()
+                .map(|c| inline(c, 0, base, true).0)
+                .collect();
+            for (_, text) in row.iter_mut().flatten() {
+                // Only <br> puts a newline here, and a cell is one line.
+                *text = text.replace('\n', " ");
+            }
+            row
+        };
+        let size = |cell: &[Span]| -> usize { cell.iter().map(|s| measure_text_width(&s.1)).sum() };
+        let header = style(&rows[0], BOLD);
+        let body: Vec<_> = rows[2..].iter().map(|r| style(r, PLAIN)).collect();
+        let mut widths: Vec<usize> = header.iter().map(|c| size(c)).collect();
+        for row in &body {
+            for (w, cell) in widths.iter_mut().zip(row) {
+                *w = (*w).max(size(cell));
+            }
+        }
+
+        let mut lines = vec![];
+        if widths.iter().sum::<usize>() + 3 * widths.len().saturating_sub(1) > width {
+            for (i, row) in body.iter().enumerate() {
+                if i > 0 {
+                    lines.push(vec![]);
+                }
+                for (name, cell) in header.iter().zip(row) {
+                    let mut line = name.clone();
+                    if !line.is_empty() {
+                        line.push((BOLD, ": ".to_string()));
+                    }
+                    line.extend(cell.iter().cloned());
+                    lines.push(line);
+                }
+            }
+            return lines;
+        }
+
+        let align = cells(&rows[1]);
+        for row in std::iter::once(&header).chain(&body) {
+            let mut line = vec![];
+            for (i, w) in widths.iter().enumerate() {
+                let cell = row.get(i).map_or(&[][..], |c| c);
+                let pad = w - size(cell);
+                let marks = align.get(i).map_or("", |a| a);
+                let left = match (marks.starts_with(':'), marks.ends_with(':')) {
+                    (true, true) => pad / 2,
+                    (false, true) => pad,
+                    _ => 0,
+                };
+                if i > 0 {
+                    line.push((DIM, " │ ".to_string()));
+                }
+                line.push((PLAIN, " ".repeat(left)));
+                line.extend(cell.iter().cloned());
+                line.push((PLAIN, " ".repeat(pad - left)));
+            }
+            lines.push(line);
+        }
+        let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
+        lines.insert(1, vec![(DIM, rule.join("─┼─"))]);
+        lines
+    }
 }
 
 /// `preferred` if nothing is listening there, otherwise the next free port above it.
@@ -1319,6 +1891,121 @@ mod tests {
         ] {
             assert_eq!(sse_content(skip), None, "{skip}");
         }
+    }
+
+    /// Each printed character with the SGR codes it's printed in.
+    fn rendered(chunks: &[&str]) -> Vec<(char, String)> {
+        let mut buf = vec![];
+        let mut r = markdown::Renderer::new(&mut buf, true);
+        for c in chunks {
+            r.push(c).unwrap();
+        }
+        r.finish().unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        let (mut style, mut cells) = (String::new(), vec![]);
+        let mut chars = out.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                style = chars.by_ref().skip(1).take_while(|c| *c != 'm').collect();
+            } else {
+                cells.push((c, style.clone()));
+            }
+        }
+        cells
+    }
+
+    fn shown(md: &str) -> String {
+        rendered(&[md]).iter().map(|(c, _)| c).collect()
+    }
+
+    #[test]
+    fn markdown_inline() {
+        use markdown::{BOLD, CODE, ITALIC, STRIKE, UNDERLINE};
+        let spans = |s: &str| markdown::inline(s, 0, 0, true).0;
+        let s = |style: u8, text: &str| (style, text.to_string());
+        assert_eq!(spans("a **b** c"), [s(0, "a "), s(BOLD, "b"), s(0, " c")]);
+        assert_eq!(spans("**a *b***"), [s(BOLD, "a "), s(BOLD | ITALIC, "b")]);
+        assert_eq!(spans("*a **b***"), [s(ITALIC, "a "), s(BOLD | ITALIC, "b")]);
+        assert_eq!(spans("***x***"), [s(BOLD | ITALIC, "x")]);
+        assert_eq!(
+            spans("_x_ ~~y~~"),
+            [s(ITALIC, "x"), s(0, " "), s(STRIKE, "y")]
+        );
+        assert_eq!(spans("**`a**b`**"), [s(BOLD | CODE, "a**b")]);
+        assert_eq!(spans("`` a`b ``"), [s(CODE, "a`b")]);
+        assert_eq!(spans("[t](http://x/a_(b))")[0], s(UNDERLINE, "t"));
+        assert_eq!(
+            spans(r"\*a\*").iter().map(|s| &*s.1).collect::<String>(),
+            "*a*"
+        );
+        for literal in [
+            "2 * 3 * 4",
+            "2*3*4",
+            "snake_case_name",
+            "**open",
+            "a < b",
+            "x[0] = y[1]",
+            r"\(a_1 * b_1 *c*\)",
+            "~5 and ~6",
+        ] {
+            assert_eq!(spans(literal), [s(0, literal)], "{literal}");
+        }
+    }
+
+    #[test]
+    fn markdown_blocks() {
+        assert_eq!(shown("### Hi **you**\n"), "Hi you\n\n");
+        assert_eq!(shown("- a\n   * b\n1. c"), "• a\n   • b\n1. c\n\n");
+        assert_eq!(shown("- [ ] a\n- [x] b"), "☐ a\n☑ b\n\n");
+        assert_eq!(shown("> a\n> - b"), "│ a\n│ • b\n\n");
+        assert_eq!(shown("```py\n# *x*\n\n```\nend"), "# *x*\n\nend\n\n");
+        assert_eq!(shown("#hashtag"), "#hashtag\n\n");
+        // Escape sequences from the model never reach the terminal.
+        assert_eq!(shown("a\x1b[2Jb"), "a[2Jb\n\n");
+    }
+
+    #[test]
+    fn markdown_tables() {
+        let rows = ["| a | **bb** |", "|---|--:|", "| 日本 | 1 |", "| x |"].map(String::from);
+        let text = |width| -> Vec<String> {
+            markdown::layout_table(&rows, width)
+                .iter()
+                .map(|l| l.iter().map(|s| s.1.as_str()).collect())
+                .collect()
+        };
+        assert_eq!(
+            text(80),
+            ["a    │ bb", "─────┼───", "日本 │  1", "x    │   "]
+        );
+        assert_eq!(text(5), ["a: 日本", "bb: 1", "", "a: x"]);
+    }
+
+    #[test]
+    fn markdown_is_the_same_however_it_is_chunked() {
+        let md = "# Title\n\n1. **Bold *both***: a `code` b\n   - **x**: 2 * 3, snake_case ~~no~~\n\
+            - [x] done\n* * *\n> quote **b**\n\n| a | b |\n|---|:-:|\n| `1` | é |\n\n```rust\nlet a = \"``\";\n```\n\
+            see [docs](https://a.b/c) ![i](u) <https://x.y> **open and _more\n***\n日本 *語*";
+        let whole = rendered(&[md]);
+        let chars: Vec<String> = md.chars().map(String::from).collect();
+        for size in 1..9 {
+            let chunks: Vec<String> = chars.chunks(size).map(|c| c.concat()).collect();
+            let chunks: Vec<&str> = chunks.iter().map(String::as_str).collect();
+            assert_eq!(rendered(&chunks), whole, "chunks of {size}");
+        }
+    }
+
+    #[test]
+    fn markdown_streams_and_pipes_stay_raw() {
+        let mut buf = vec![];
+        markdown::Renderer::new(&mut buf, true)
+            .push("Plain text then **bo")
+            .unwrap();
+        assert_eq!(buf, b"Plain text then ");
+        buf.clear();
+        markdown::Renderer::new(&mut buf, false)
+            .push("# **x")
+            .unwrap();
+        assert_eq!(buf, b"# **x");
     }
 
     #[test]
